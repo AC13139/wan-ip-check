@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -121,10 +123,11 @@ func DetectIP(ctx context.Context, cfg WANInterfaceConfig, baseClient *http.Clie
 		timeout = 10 * time.Second
 	}
 
-	client, err := buildEgressClient(cfg.Egress, baseClient, timeout)
+	client, cleanup, err := buildEgressClient(cfg.Egress, baseClient, timeout)
 	if err != nil {
 		return "", fmt.Errorf("building egress client: %w", err)
 	}
+	defer cleanup()
 
 	urls := cfg.ProbeURLs
 	if cfg.Strategy == "single" && len(urls) > 0 {
@@ -232,6 +235,10 @@ func classifyTransportError(err error) probeStage {
 	if errors.As(err, &dnsErr) {
 		return stageDNS
 	}
+	var resolveErr *probeResolveError
+	if errors.As(err, &resolveErr) {
+		return stageDNS
+	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "tls") || strings.Contains(msg, "x509") {
 		return stageTLS
@@ -246,14 +253,20 @@ func classifyTransportError(err error) probeStage {
 	return stageConnect
 }
 
-// buildEgressClient returns an HTTP client configured for the egress mode.
-func buildEgressClient(egress EgressConfig, baseClient *http.Client, timeout time.Duration) (*http.Client, error) {
+// buildEgressClient returns an HTTP client configured for the egress mode and
+// a cleanup function that releases idle connections when the client is
+// per-call rather than cached.
+func buildEgressClient(egress EgressConfig, baseClient *http.Client, timeout time.Duration) (*http.Client, func(), error) {
+	noop := func() {}
 	switch egress.Mode {
 	case "proxy":
 		if egress.ProxyURL == "" {
-			return nil, fmt.Errorf("proxy mode requires proxy_url")
+			return nil, nil, fmt.Errorf("proxy mode requires proxy_url")
 		}
-		return getProxyClient(egress.ProxyURL, timeout)
+		// In proxy mode the proxy resolves the probe hostname remotely, so no
+		// local DNS is involved.
+		client, err := getProxyClient(egress.ProxyURL, timeout)
+		return client, noop, err
 
 	case "gateway":
 		// Gateway mode: tag probe sockets with an fwmark matching the PBR rule
@@ -261,12 +274,14 @@ func buildEgressClient(egress EgressConfig, baseClient *http.Client, timeout tim
 		// used by both EnsureRoute and here so we don't need to plumb the
 		// mark through config.
 		if egress.InterfaceName == "" || egress.Gateway == "" {
-			return baseClient, nil
+			client, cleanup := newProbeClientFromBase(baseClient, timeout)
+			return client, cleanup, nil
 		}
 		_, mark := DeriveMarkAndTable(egress.InterfaceName + "|" + egress.Gateway)
-		return getCachedClient(fmt.Sprintf("mark|%d|%s", mark, timeout), func() *http.Client {
+		client := getCachedClient(fmt.Sprintf("mark|%d|%s", mark, timeout), func() *http.Client {
 			return buildClientWithMark(mark, timeout)
-		}), nil
+		})
+		return client, noop, nil
 
 	default: // "default" or ""
 		if egress.InterfaceName != "" || egress.SourceAddress != "" {
@@ -274,18 +289,290 @@ func buildEgressClient(egress EgressConfig, baseClient *http.Client, timeout tim
 			if addr == "" && egress.InterfaceName != "" {
 				resolved, err := resolveSourceIP(egress.InterfaceName)
 				if err != nil {
-					return nil, fmt.Errorf("default mode: interface %q not found or has no IPv4: %w", egress.InterfaceName, err)
+					return nil, nil, fmt.Errorf("default mode: interface %q not found or has no IPv4: %w", egress.InterfaceName, err)
 				}
 				addr = resolved
 			}
 			if addr != "" {
-				return getCachedClient("bind|"+addr+"|"+timeout.String(), func() *http.Client {
+				client := getCachedClient("bind|"+addr+"|"+timeout.String(), func() *http.Client {
 					return buildClientWithLocalAddr(addr, timeout)
-				}), nil
+				})
+				return client, noop, nil
 			}
 		}
-		return baseClient, nil
+		client, cleanup := newProbeClientFromBase(baseClient, timeout)
+		return client, cleanup, nil
 	}
+}
+
+// --- DNS-independent probe resolution ---
+//
+// Probe DNS must not depend on the host's local resolver (Pi-hole, split-DNS,
+// router DNS). A sinkholed answer (0.0.0.0/::) or broken local resolver would
+// otherwise fail every probe even when the egress path is healthy. Probe
+// hostnames are resolved via DNS-over-HTTPS endpoints addressed by IP literal
+// first, then via the system resolver as a last resort; every answer is
+// validated as a usable public IPv4 before use.
+
+type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+type dohEndpoint struct {
+	name       string
+	dialAddr   string // IP:port dialed directly — no DNS needed
+	serverName string // TLS SNI + HTTP Host
+	buildURL   func(host string) string
+}
+
+var probeDoHEndpoints = []dohEndpoint{
+	{
+		name:       "alidns",
+		dialAddr:   "223.5.5.5:443",
+		serverName: "dns.alidns.com",
+		buildURL: func(host string) string {
+			return "https://dns.alidns.com/resolve?name=" + url.QueryEscape(host) + "&type=1"
+		},
+	},
+	{
+		name:       "dnspod",
+		dialAddr:   "1.12.12.12:443",
+		serverName: "doh.pub",
+		buildURL: func(host string) string {
+			return "https://doh.pub/dns-query?name=" + url.QueryEscape(host) + "&type=A"
+		},
+	},
+	{
+		name:       "cloudflare",
+		dialAddr:   "1.1.1.1:443",
+		serverName: "cloudflare-dns.com",
+		buildURL: func(host string) string {
+			return "https://cloudflare-dns.com/dns-query?name=" + url.QueryEscape(host) + "&type=A"
+		},
+	},
+}
+
+const (
+	probeDNSCacheTTL = 5 * time.Minute
+	dohQueryTimeout  = 4 * time.Second
+)
+
+type cachedProbeIP struct {
+	ip      net.IP
+	expires time.Time
+}
+
+var (
+	probeDNSCacheMu sync.Mutex
+	probeDNSCache   = make(map[string]cachedProbeIP)
+)
+
+func lookupCachedProbeIP(host string) net.IP {
+	probeDNSCacheMu.Lock()
+	defer probeDNSCacheMu.Unlock()
+	e, ok := probeDNSCache[host]
+	if !ok || time.Now().After(e.expires) {
+		return nil
+	}
+	return e.ip
+}
+
+func cacheProbeIP(host string, ip net.IP) {
+	probeDNSCacheMu.Lock()
+	defer probeDNSCacheMu.Unlock()
+	// Bound cache size; probe hosts are few, but avoid unbounded growth if
+	// custom probe URLs change over time.
+	if len(probeDNSCache) > 64 {
+		for k, e := range probeDNSCache {
+			if time.Now().After(e.expires) {
+				delete(probeDNSCache, k)
+			}
+		}
+	}
+	probeDNSCache[host] = cachedProbeIP{ip: append(net.IP(nil), ip...), expires: time.Now().Add(probeDNSCacheTTL)}
+}
+
+// isUsablePublicIPv4 rejects unspecified, loopback, private, link-local,
+// multicast, broadcast and CGNAT answers — e.g. the 0.0.0.0 returned by DNS
+// sinkholes / Pi-hole blocking mode.
+func isUsablePublicIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4[0] == 0 || v4.Equal(net.IPv4bcast) {
+		return false
+	}
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 { // 100.64.0.0/10 CGNAT
+		return false
+	}
+	return !v4.IsLoopback() && !v4.IsPrivate() && !v4.IsLinkLocalUnicast() &&
+		!v4.IsLinkLocalMulticast() && !v4.IsMulticast() && !v4.IsUnspecified()
+}
+
+// resolveProbeHost resolves host to a usable public IPv4, trying IP-addressed
+// DoH endpoints first and the system resolver last.
+func resolveProbeHost(ctx context.Context, host string, baseDial dialFunc) (net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip, nil
+	}
+	if ip := lookupCachedProbeIP(host); ip != nil {
+		return ip, nil
+	}
+
+	var errs []string
+	for _, ep := range probeDoHEndpoints {
+		ip, err := queryDoH(ctx, ep, host, baseDial)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", ep.name, err))
+			continue
+		}
+		cacheProbeIP(host, ip)
+		return ip, nil
+	}
+
+	if ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host); err == nil {
+		for _, ip := range ips {
+			if isUsablePublicIPv4(ip) {
+				cacheProbeIP(host, ip)
+				return ip, nil
+			}
+		}
+		errs = append(errs, "system: no usable public IPv4 in answer")
+	} else {
+		errs = append(errs, "system: "+err.Error())
+	}
+	return nil, &probeResolveError{host: host, detail: strings.Join(errs, "; ")}
+}
+
+// probeResolveError marks a probe hostname resolution failure so it is
+// classified as a DNS-stage failure.
+type probeResolveError struct {
+	host   string
+	detail string
+}
+
+func (e *probeResolveError) Error() string {
+	return fmt.Sprintf("resolving %s: %s", e.host, e.detail)
+}
+
+// queryDoH performs a single DoH JSON A query against an endpoint addressed by
+// IP literal, preserving TLS verification via the endpoint's server name.
+func queryDoH(ctx context.Context, ep dohEndpoint, host string, baseDial dialFunc) (net.IP, error) {
+	qctx, cancel := context.WithTimeout(ctx, dohQueryTimeout)
+	defer cancel()
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return baseDial(ctx, network, ep.dialAddr)
+		},
+		TLSClientConfig:     &tls.Config{ServerName: ep.serverName, MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout: dohQueryTimeout,
+	}
+	defer transport.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(qctx, http.MethodGet, ep.buildURL(host), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/dns-json")
+
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Status int `json:"Status"`
+		Answer []struct {
+			Type int    `json:"type"`
+			Data string `json:"data"`
+		} `json:"Answer"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decoding response: %w", err)
+	}
+	if payload.Status != 0 {
+		return nil, fmt.Errorf("DNS status %d", payload.Status)
+	}
+	for _, ans := range payload.Answer {
+		if ans.Type != 1 {
+			continue
+		}
+		if ip := net.ParseIP(ans.Data); isUsablePublicIPv4(ip) {
+			return ip, nil
+		}
+	}
+	return nil, fmt.Errorf("no usable public IPv4 in answer")
+}
+
+// wrapProbeDial resolves non-literal hostnames via resolveProbeHost before
+// dialing, leaving IP-literal targets untouched.
+func wrapProbeDial(base dialFunc) dialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return base(ctx, network, addr)
+		}
+		if net.ParseIP(host) != nil {
+			return base(ctx, network, addr)
+		}
+		ip, err := resolveProbeHost(ctx, host, base)
+		if err != nil {
+			return nil, err
+		}
+		return base(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+}
+
+// newProbeClientFromBase clones baseClient's transport (when it is an
+// *http.Transport) and installs DNS-independent probe dialing. The returned
+// cleanup closes idle connections on the cloned transport.
+func newProbeClientFromBase(baseClient *http.Client, timeout time.Duration) (*http.Client, func()) {
+	if baseClient == nil {
+		baseClient = &http.Client{}
+	}
+	noop := func() {}
+	var tr *http.Transport
+	switch t := baseClient.Transport.(type) {
+	case *http.Transport:
+		tr = t.Clone()
+	case nil:
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+	default:
+		// Unknown RoundTripper (e.g. test fake): leave it untouched.
+		return baseClient, noop
+	}
+
+	var baseDial dialFunc
+	switch {
+	case tr.DialContext != nil:
+		baseDial = tr.DialContext
+	case tr.Dial != nil:
+		d := tr.Dial
+		baseDial = func(_ context.Context, network, addr string) (net.Conn, error) {
+			return d(network, addr)
+		}
+	default:
+		dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+		baseDial = dialer.DialContext
+	}
+	tr.DialContext = wrapProbeDial(baseDial)
+	tr.Dial = nil
+
+	client := &http.Client{
+		Transport:     tr,
+		CheckRedirect: baseClient.CheckRedirect,
+		Jar:           baseClient.Jar,
+		Timeout:       baseClient.Timeout,
+	}
+	return client, tr.CloseIdleConnections
 }
 
 // probeIP fetches the public IP from a single URL.
@@ -389,7 +676,7 @@ func buildClientWithMark(mark uint32, timeout time.Duration) *http.Client {
 		},
 	}
 	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
+		DialContext:           wrapProbeDial(dialer.DialContext),
 		MaxIdleConns:          10,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -405,7 +692,7 @@ func buildClientWithLocalAddr(addr string, timeout time.Duration) *http.Client {
 		LocalAddr: &net.TCPAddr{IP: net.ParseIP(addr)},
 	}
 	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
+		DialContext:           wrapProbeDial(dialer.DialContext),
 		MaxIdleConns:          10,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,

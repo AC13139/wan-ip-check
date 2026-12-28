@@ -161,6 +161,8 @@ Each WAN runs its own probe chain. Default URLs:
 
 Strategy is **fallback** by default (try in order until one returns a valid IPv4) or **single** (only hit the first URL). Timeout is per-WAN.
 
+Probe hostnames are resolved through IP-addressed DNS-over-HTTPS endpoints (AliDNS, DNSPod, Cloudflare) before falling back to the system resolver, and answers that are not a usable public IPv4 (e.g. `0.0.0.0` from a sinkhole or Pi-hole blocking) are rejected. Probe detection therefore does not depend on the host's local/split-DNS setup.
+
 Only IPv4 today. IPv6 / AAAA is tracked in [issue #28](https://github.com/AC13139/wan-ip-check/issues/28).
 
 ## Event History
