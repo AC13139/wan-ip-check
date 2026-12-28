@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -35,16 +36,16 @@ type WANInterface struct {
 // EgressConfig defines how IP detection traffic is routed.
 type EgressConfig struct {
 	Mode          string `json:"mode"`           // "default", "gateway", "proxy"
-	InterfaceName string `json:"interface_name"`  // for default/gateway modes
-	SourceAddress string `json:"source_address"`  // auto-detected or manual override
-	Gateway       string `json:"gateway"`          // for gateway mode (PBR routing)
-	ProxyURL      string `json:"proxy_url"`        // for proxy mode
+	InterfaceName string `json:"interface_name"` // for default/gateway modes
+	SourceAddress string `json:"source_address"` // auto-detected or manual override
+	Gateway       string `json:"gateway"`        // for gateway mode (PBR routing)
+	ProxyURL      string `json:"proxy_url"`      // for proxy mode
 }
 
 // WANInterfaceConfig holds the detection configuration for a WAN interface.
 type WANInterfaceConfig struct {
 	ProbeURLs   []string     `json:"probe_urls"`
-	Strategy    string       `json:"strategy"`        // "fallback" or "single"
+	Strategy    string       `json:"strategy"` // "fallback" or "single"
 	TimeoutSecs int          `json:"timeout_seconds"`
 	Egress      EgressConfig `json:"egress"`
 
@@ -130,17 +131,119 @@ func DetectIP(ctx context.Context, cfg WANInterfaceConfig, baseClient *http.Clie
 		urls = urls[:1] // only use the first URL
 	}
 
-	var lastErr error
+	var attempts []probeAttempt
 	for _, probeURL := range urls {
 		ip, err := probeIP(ctx, client, probeURL, timeout)
 		if err != nil {
-			lastErr = fmt.Errorf("%s: %w", probeURL, err)
+			attempts = append(attempts, newProbeAttempt(probeURL, err))
 			continue
 		}
 		return ip, nil
 	}
 
-	return "", fmt.Errorf("all probes failed, last error: %w", lastErr)
+	return "", formatProbeFailure(attempts)
+}
+
+// probeStage identifies where a single probe attempt failed. Transport stages
+// mean no HTTP response was received at all (DNS/TCP/TLS/timeout), which
+// points at the network/egress path; response stages mean the provider
+// answered but the answer was unusable.
+type probeStage string
+
+const (
+	stageDNS           probeStage = "dns"
+	stageConnect       probeStage = "connect"
+	stageTLS           probeStage = "tls"
+	stageTimeout       probeStage = "timeout"
+	stageHTTP          probeStage = "http"
+	stageInvalidIP     probeStage = "invalid-response"
+	stageRequestConfig probeStage = "request"
+)
+
+func (s probeStage) isTransport() bool {
+	switch s {
+	case stageDNS, stageConnect, stageTLS, stageTimeout:
+		return true
+	}
+	return false
+}
+
+// probeAttempt records one failed probe URL, its failure stage and the error.
+type probeAttempt struct {
+	URL   string
+	Stage probeStage
+	Err   error
+}
+
+// probeError wraps an error with the stage where the probe failed so DetectIP
+// can classify the failure without parsing error strings.
+type probeError struct {
+	stage probeStage
+	err   error
+}
+
+func (e *probeError) Error() string { return e.err.Error() }
+func (e *probeError) Unwrap() error { return e.err }
+
+func newProbeAttempt(url string, err error) probeAttempt {
+	stage := stageRequestConfig
+	var pe *probeError
+	if errors.As(err, &pe) {
+		stage = pe.stage
+	}
+	return probeAttempt{URL: url, Stage: stage, Err: err}
+}
+
+// formatProbeFailure builds an error that includes every probe's failure and
+// an overall diagnosis distinguishing a network-level outage (no probe got an
+// HTTP response) from provider-level failures (providers answered unusably).
+func formatProbeFailure(attempts []probeAttempt) error {
+	if len(attempts) == 0 {
+		return fmt.Errorf("all probes failed: no probe URLs attempted")
+	}
+
+	transport := 0
+	parts := make([]string, 0, len(attempts))
+	for _, a := range attempts {
+		if a.Stage.isTransport() {
+			transport++
+		}
+		parts = append(parts, fmt.Sprintf("%s [%s]: %v", a.URL, a.Stage, a.Err))
+	}
+
+	var diagnosis string
+	switch {
+	case transport == len(attempts):
+		diagnosis = fmt.Sprintf("network-level failure: all %d probes failed before an HTTP response (DNS/TCP/TLS/egress unreachable)", len(attempts))
+	case transport > 0:
+		diagnosis = fmt.Sprintf("mixed failure: %d/%d probes failed at network level, others returned unusable HTTP responses", transport, len(attempts))
+	default:
+		diagnosis = fmt.Sprintf("provider-level failure: all %d probes received HTTP responses but none returned a valid IPv4", len(attempts))
+	}
+
+	return fmt.Errorf("all probes failed (%s): %s", diagnosis, strings.Join(parts, "; "))
+}
+
+// classifyTransportError maps a transport-level error (from client.Do or body
+// read) to a probe stage. Order matters: a TLS handshake timeout is reported
+// as stageTLS, not stageTimeout.
+func classifyTransportError(err error) probeStage {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return stageDNS
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "tls") || strings.Contains(msg, "x509") {
+		return stageTLS
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return stageTimeout
+	}
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout") {
+		return stageTimeout
+	}
+	return stageConnect
 }
 
 // buildEgressClient returns an HTTP client configured for the egress mode.
@@ -192,28 +295,28 @@ func probeIP(ctx context.Context, client *http.Client, url string, timeout time.
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", fmt.Errorf("creating request: %w", err)
+		return "", &probeError{stage: stageRequestConfig, err: fmt.Errorf("creating request: %w", err)}
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("fetching: %w", err)
+		return "", &probeError{stage: classifyTransportError(err), err: fmt.Errorf("fetching: %w", err)}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", &probeError{stage: stageHTTP, err: fmt.Errorf("HTTP %d", resp.StatusCode)}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256))
 	if err != nil {
-		return "", fmt.Errorf("reading body: %w", err)
+		return "", &probeError{stage: classifyTransportError(err), err: fmt.Errorf("reading body: %w", err)}
 	}
 
 	ip := strings.TrimSpace(string(body))
 	parsed := net.ParseIP(ip)
 	if parsed == nil || parsed.To4() == nil {
-		return "", fmt.Errorf("invalid IPv4: %q", ip)
+		return "", &probeError{stage: stageInvalidIP, err: fmt.Errorf("invalid IPv4: %q", ip)}
 	}
 
 	return ip, nil
@@ -261,7 +364,7 @@ func getProxyClient(proxyURLStr string, timeout time.Duration) (*http.Client, er
 			Proxy:                 http.ProxyURL(proxyURL),
 			MaxIdleConns:          10,
 			IdleConnTimeout:       30 * time.Second,
-			TLSHandshakeTimeout:  10 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
 		return &http.Client{Transport: transport, Timeout: timeout}
@@ -305,7 +408,7 @@ func buildClientWithLocalAddr(addr string, timeout time.Duration) *http.Client {
 		DialContext:           dialer.DialContext,
 		MaxIdleConns:          10,
 		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:  10 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &http.Client{Transport: transport, Timeout: timeout}
