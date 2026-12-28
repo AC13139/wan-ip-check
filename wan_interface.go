@@ -205,49 +205,71 @@ func formatProbeFailure(attempts []probeAttempt) error {
 		return fmt.Errorf("all probes failed: no probe URLs attempted")
 	}
 
-	transport := 0
+	transport, config := 0, 0
 	parts := make([]string, 0, len(attempts))
+	errs := make([]error, 0, len(attempts))
 	for _, a := range attempts {
 		if a.Stage.isTransport() {
 			transport++
 		}
+		if a.Stage == stageRequestConfig {
+			config++
+		}
 		parts = append(parts, fmt.Sprintf("%s [%s]: %v", a.URL, a.Stage, a.Err))
+		errs = append(errs, a.Err)
 	}
 
 	var diagnosis string
 	switch {
 	case transport == len(attempts):
 		diagnosis = fmt.Sprintf("network-level failure: all %d probes failed before an HTTP response (DNS/TCP/TLS/egress unreachable)", len(attempts))
-	case transport > 0:
-		diagnosis = fmt.Sprintf("mixed failure: %d/%d probes failed at network level, others returned unusable HTTP responses", transport, len(attempts))
+	case config == len(attempts):
+		diagnosis = fmt.Sprintf("configuration failure: all %d probes had invalid URLs or request errors", len(attempts))
+	case transport+config > 0:
+		diagnosis = fmt.Sprintf("mixed failure: %d/%d probes failed at network level, %d/%d had request errors, the rest returned unusable HTTP responses", transport, len(attempts), config, len(attempts))
 	default:
 		diagnosis = fmt.Sprintf("provider-level failure: all %d probes received HTTP responses but none returned a valid IPv4", len(attempts))
 	}
 
-	return fmt.Errorf("all probes failed (%s): %s", diagnosis, strings.Join(parts, "; "))
+	return &probeFailureError{msg: fmt.Sprintf("all probes failed (%s): %s", diagnosis, strings.Join(parts, "; ")), errs: errs}
+}
+
+// probeFailureError preserves the underlying per-probe error chain (for
+// errors.Is/As) while presenting the aggregated failure message.
+type probeFailureError struct {
+	msg  string
+	errs []error
+}
+
+func (e *probeFailureError) Error() string { return e.msg }
+func (e *probeFailureError) Unwrap() []error {
+	return e.errs
 }
 
 // classifyTransportError maps a transport-level error (from client.Do or body
-// read) to a probe stage. Order matters: a TLS handshake timeout is reported
-// as stageTLS, not stageTimeout.
+// read) to a probe stage. Order matters: an expired context deadline is
+// reported as stageTimeout; a transport TLS handshake timeout error as stageTLS.
 func classifyTransportError(err error) probeStage {
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return stageDNS
 	}
-	var resolveErr *probeResolveError
-	if errors.As(err, &resolveErr) {
-		return stageDNS
+	if errors.Is(err, context.DeadlineExceeded) {
+		return stageTimeout
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "tls") || strings.Contains(msg, "x509") {
 		return stageTLS
 	}
+	var resolveErr *probeResolveError
+	if errors.As(err, &resolveErr) {
+		return stageDNS
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return stageTimeout
 	}
-	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout") {
+	if strings.Contains(msg, "timeout") {
 		return stageTimeout
 	}
 	return stageConnect
@@ -352,7 +374,8 @@ var probeDoHEndpoints = []dohEndpoint{
 
 const (
 	probeDNSCacheTTL = 5 * time.Minute
-	dohQueryTimeout  = 4 * time.Second
+	dohTotalBudget   = 2 * time.Second // cap spent on DoH before system fallback
+	dohQueryTimeout  = 4 * time.Second // per-query upper bound
 )
 
 type cachedProbeIP struct {
@@ -378,16 +401,21 @@ func lookupCachedProbeIP(host string) net.IP {
 func cacheProbeIP(host string, ip net.IP) {
 	probeDNSCacheMu.Lock()
 	defer probeDNSCacheMu.Unlock()
+	now := time.Now()
 	// Bound cache size; probe hosts are few, but avoid unbounded growth if
 	// custom probe URLs change over time.
-	if len(probeDNSCache) > 64 {
-		for k, e := range probeDNSCache {
-			if time.Now().After(e.expires) {
-				delete(probeDNSCache, k)
-			}
+	for k, e := range probeDNSCache {
+		if now.After(e.expires) {
+			delete(probeDNSCache, k)
 		}
 	}
-	probeDNSCache[host] = cachedProbeIP{ip: append(net.IP(nil), ip...), expires: time.Now().Add(probeDNSCacheTTL)}
+	if _, exists := probeDNSCache[host]; !exists && len(probeDNSCache) >= 64 {
+		for k := range probeDNSCache {
+			delete(probeDNSCache, k)
+			break
+		}
+	}
+	probeDNSCache[host] = cachedProbeIP{ip: append(net.IP(nil), ip...), expires: now.Add(probeDNSCacheTTL)}
 }
 
 // isUsablePublicIPv4 rejects unspecified, loopback, private, link-local,
@@ -409,7 +437,8 @@ func isUsablePublicIPv4(ip net.IP) bool {
 }
 
 // resolveProbeHost resolves host to a usable public IPv4, trying IP-addressed
-// DoH endpoints first and the system resolver last.
+// DoH endpoints in parallel (bounded by dohTotalBudget) first and the system
+// resolver last, so blocked/slow DoH cannot consume the whole probe timeout.
 func resolveProbeHost(ctx context.Context, host string, baseDial dialFunc) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip, nil
@@ -418,13 +447,8 @@ func resolveProbeHost(ctx context.Context, host string, baseDial dialFunc) (net.
 		return ip, nil
 	}
 
-	var errs []string
-	for _, ep := range probeDoHEndpoints {
-		ip, err := queryDoH(ctx, ep, host, baseDial)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", ep.name, err))
-			continue
-		}
+	ip, errs := resolveViaDoH(ctx, host, baseDial)
+	if ip != nil {
 		cacheProbeIP(host, ip)
 		return ip, nil
 	}
@@ -440,19 +464,73 @@ func resolveProbeHost(ctx context.Context, host string, baseDial dialFunc) (net.
 	} else {
 		errs = append(errs, "system: "+err.Error())
 	}
-	return nil, &probeResolveError{host: host, detail: strings.Join(errs, "; ")}
+	var cause error
+	if err := ctx.Err(); err != nil {
+		cause = err
+	}
+	return nil, &probeResolveError{host: host, detail: strings.Join(errs, "; "), cause: cause}
+}
+
+// resolveViaDoH queries all DoH endpoints concurrently and returns the first
+// usable public IPv4 within a bounded budget, or the collected error strings.
+func resolveViaDoH(ctx context.Context, host string, baseDial dialFunc) (net.IP, []string) {
+	budget := dohTotalBudget
+	if dl, ok := ctx.Deadline(); ok {
+		if third := time.Until(dl) / 3; third < budget {
+			budget = third
+		}
+	}
+	if budget < 100*time.Millisecond {
+		budget = 100 * time.Millisecond
+	}
+	qctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	type dohResult struct {
+		name string
+		ip   net.IP
+		err  error
+	}
+	ch := make(chan dohResult, len(probeDoHEndpoints))
+	for _, ep := range probeDoHEndpoints {
+		go func(ep dohEndpoint) {
+			ip, err := queryDoH(qctx, ep, host, baseDial)
+			ch <- dohResult{name: ep.name, ip: ip, err: err}
+		}(ep)
+	}
+
+	var errs []string
+	for range probeDoHEndpoints {
+		select {
+		case r := <-ch:
+			if r.err == nil && r.ip != nil {
+				cancel()
+				return r.ip, nil
+			}
+			if r.err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", r.name, r.err))
+			}
+		case <-qctx.Done():
+			errs = append(errs, "doh: "+qctx.Err().Error())
+			return nil, errs
+		}
+	}
+	return nil, errs
 }
 
 // probeResolveError marks a probe hostname resolution failure so it is
-// classified as a DNS-stage failure.
+// classified as a DNS-stage failure (or timeout if the probe context expired).
 type probeResolveError struct {
 	host   string
 	detail string
+	cause  error
 }
 
 func (e *probeResolveError) Error() string {
 	return fmt.Sprintf("resolving %s: %s", e.host, e.detail)
 }
+
+func (e *probeResolveError) Unwrap() error { return e.cause }
 
 // queryDoH performs a single DoH JSON A query against an endpoint addressed by
 // IP literal, preserving TLS verification via the endpoint's server name.
@@ -565,6 +643,12 @@ func newProbeClientFromBase(baseClient *http.Client, timeout time.Duration) (*ht
 	}
 	tr.DialContext = wrapProbeDial(baseDial)
 	tr.Dial = nil
+	// Clone() copies the base transport's ALPN NextProtos (which include "h2"
+	// once it has been used), but installing a custom DialContext otherwise
+	// makes http.Transport disable HTTP/2 — causing ALPN to negotiate h2 while
+	// the client speaks HTTP/1.1 ("malformed HTTP response" SETTINGS bytes).
+	// ForceAttemptHTTP2 keeps HTTP/2 auto-configuration on with the custom dialer.
+	tr.ForceAttemptHTTP2 = true
 
 	client := &http.Client{
 		Transport:     tr,
