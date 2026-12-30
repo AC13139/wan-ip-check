@@ -1,0 +1,49 @@
+{
+  "_comment": [
+    "GENERIC outbound sanitisation patterns for the public wan-ip-check repo.",
+    "This file is TRACKED and must never contain a real host, domain, IP,",
+    "e-mail address, token or local path. Real values belong in the",
+    "git-ignored .claude/sanitize-patterns.local.json and .claude/env-map.local.md.",
+    "Merged with the local file by .claude/hooks/sanitize_common.py."
+  ],
+  "version": 1,
+
+  "_comment_internal_host_suffixes": "Suffixes that only ever appear on a private network.",
+  "internal_host_suffixes": ["local", "lan", "internal", "intranet", "home.arpa"],
+
+  "_comment_allowed_email_domains": "Domains whose e-mail addresses are safe to publish. A listed domain also covers its subdomains.",
+  "allowed_email_domains": [
+    "github.com",
+    "anthropic.com"
+  ],
+
+  "_comment_allow_exact": "Exact strings that are always safe to publish.",
+  "allow_exact": [
+    "192.168.x.x",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "YOUR_WEBHOOK_ID",
+    "YOUR_WEBHOOK_TOKEN",
+    "your-cloudflare-api-token",
+    "your-zone-id",
+    "your-account-id",
+    "your-gateway-location-id",
+    "replace-me-with-the-output-of-openssl-rand-hex-32"
+  ],
+
+  "_comment_doc_ip_ranges": "Documentation ranges, safe in examples.",
+  "doc_ip_ranges": ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"],
+
+  "_comment_custom_domains": "Empty on purpose. Real domains go in the local file.",
+  "custom_domains": [],
+
+  "_comment_banned_literals": "Empty on purpose. Real values go in the local file.",
+  "banned_literals": [],
+
+  "_comment_extra_emails": "Empty on purpose. Real addresses go in the local file.",
+  "extra_emails": [],
+
+  "_comment_public_in_repo": "Empty on purpose. Values that already ship in a tracked file go in the local file.",
+  "public_in_repo": []
+}

@@ -48,7 +48,20 @@ AGENTS.md
 docs/
 
 # Claude / Codex
-.claude/
+# The outbound sanitisation gate must be TRACKED so every contributor and
+# every fresh clone inherits it. Only local-only state stays ignored.
+.claude/*
+!.claude/settings.json
+!.claude/env-map.example.md
+!.claude/sanitize-patterns.json
+!.claude/hooks/
+!.claude/hooks/*.py
+.claude/env-map.local.md
+.claude/sanitize-patterns.local.json
+.claude/settings.local.json
+.claude/worktrees/
+__pycache__/
+*.pyc
 .codex
 .codex/
 CLAUDE.md

@@ -44,6 +44,28 @@ suggest your own.
 **Send a pull request.** The rest of this document is about making that go
 smoothly.
 
+## Before you post anything
+
+This repository is public, so every issue, comment, pull request, README,
+and wiki page is readable by anyone, permanently.
+
+- **Never paste private infrastructure details.** No real private IP
+  addresses, hostnames, e-mail addresses, API tokens, webhook URLs, or
+  absolute host paths. Use a symbolic placeholder instead — `${NAS_IP}`,
+  `${PRIMARY_HOST}`, `${LOCAL_DOMAIN}` — or a documentation-range address
+  such as `192.0.2.10` in examples.
+- **Use repo-relative paths** (`templates/`, `internal/`) rather than paths
+  from your own machine.
+- **Scrub logs before pasting them.** Remove `Authorization` headers,
+  cookies, tokens, and absolute paths; keep the error message and the
+  failing step.
+
+A `PreToolUse` hook in `.claude/hooks/` blocks GitHub write commands and
+public pushes whose payload matches one of these rules, and a `gitleaks`
+workflow scans every push and pull request as a backstop. If either
+blocks you, rewrite the payload — the value belongs in your local
+environment, not in the repository.
+
 ## Development environment
 
 Requirements:

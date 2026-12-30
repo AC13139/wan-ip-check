@@ -1,0 +1,37 @@
+# gitleaks configuration for the public wan-ip-check repository.
+#
+# This file is TRACKED and must stay GENERIC: no real host, domain, IP,
+# e-mail address, token or local path. The outbound sanitisation gate in
+# .claude/hooks/ is the primary control; this workflow is a backstop that
+# catches secrets which entered through another path.
+#
+# Pattern source of truth for the agent gate: .claude/sanitize-patterns.json
+# (generic) plus the git-ignored .claude/sanitize-patterns.local.json.
+
+title = "wan-ip-check gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documentation placeholders already public in the repository"
+paths = [
+  '''(^|/)\.env\.example$''',
+  '''(^|/)templates/''',
+  '''(^|/)static/''',
+  '''(^|/)docs/''',
+  '''(^|/)CONTRIBUTING\.md$''',
+]
+regexes = [
+  # Documentation-range addresses used as example values.
+  '''\b192\.0\.2\.\d{1,3}\b''',
+  '''\b198\.51\.100\.\d{1,3}\b''',
+  '''\b203\.0\.113\.\d{1,3}\b''',
+  # Placeholder tokens shipped in the example configuration.
+  '''YOUR_WEBHOOK_ID''',
+  '''YOUR_WEBHOOK_TOKEN''',
+  '''your-cloudflare-api-token''',
+  '''your-zone-id''',
+  '''your-account-id''',
+  '''your-gateway-location-id''',
+]
