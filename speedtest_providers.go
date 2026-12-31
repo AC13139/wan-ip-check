@@ -62,7 +62,10 @@ func measurePing(ctx context.Context, client *http.Client, url string, n int) (f
 			return 0, err
 		}
 		start := time.Now()
-		resp, err := client.Do(req) // codeql[go/request-forgery] -- operator-configured URL
+		// The URL comes from the operator-configured action config, the same
+		// trust model the WAN interface probe URLs already use.
+		// codeql[go/request-forgery]
+		resp, err := client.Do(req)
 		if err != nil {
 			return 0, err
 		}
@@ -144,7 +147,10 @@ func uploadStream(ctx context.Context, client *http.Client, url string, maxBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = maxBytes
 	start := time.Now()
-	resp, err := client.Do(req) // lgtm[go/request-forgery] -- operator-configured URL
+	// The URL comes from the operator-configured action config, the same
+	// trust model the WAN interface probe URLs already use.
+	// codeql[go/request-forgery]
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil && body.n > 0 {
 			return body.n, time.Since(start).Seconds(), nil
