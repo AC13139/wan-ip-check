@@ -62,6 +62,7 @@ func measurePing(ctx context.Context, client *http.Client, url string, n int) (f
 			return 0, err
 		}
 		start := time.Now()
+		// codeql[go/request-forgery] -- operator-configured URL, same trust model as the probe URLs
 		resp, err := client.Do(req)
 		if err != nil {
 			return 0, err
@@ -144,6 +145,7 @@ func uploadStream(ctx context.Context, client *http.Client, url string, maxBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = maxBytes
 	start := time.Now()
+	// codeql[go/request-forgery] -- operator-configured URL, same trust model as the probe URLs
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil && body.n > 0 {
