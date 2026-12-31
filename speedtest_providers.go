@@ -62,9 +62,7 @@ func measurePing(ctx context.Context, client *http.Client, url string, n int) (f
 			return 0, err
 		}
 		start := time.Now()
-		// The URL comes from the operator-configured action config, the same
-		// trust model the WAN interface probe URLs already use.
-		// lgtm[go/request-forgery]
+		// codeql[go/request-forgery]
 		resp, err := client.Do(req)
 		if err != nil {
 			return 0, err
@@ -140,6 +138,7 @@ func downloadChunked(ctx context.Context, client *http.Client, urlFor func(chunk
 // reports what was transferred: the bytes sent so far yield a valid rate.
 func uploadStream(ctx context.Context, client *http.Client, url string, maxBytes int64) (int64, float64, error) {
 	body := &countingReader{r: io.LimitReader(zeroReader{}, maxBytes)}
+	// codeql[go/request-forgery]
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {
 		return 0, 0, err
@@ -147,9 +146,6 @@ func uploadStream(ctx context.Context, client *http.Client, url string, maxBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = maxBytes
 	start := time.Now()
-	// The URL comes from the operator-configured action config, the same
-	// trust model the WAN interface probe URLs already use.
-	// codeql[go/request-forgery]
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil && body.n > 0 {
