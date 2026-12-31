@@ -148,10 +148,17 @@ Pick a provider:
 | Provider | How it is measured | Credentials |
 |---|---|---|
 | **Cloudflare** | natively over HTTP against the public speed-test endpoints | none |
-| **LibreSpeed** | natively over HTTP against your own LibreSpeed server (`server_url` required) | none |
+| **LibreSpeed** | natively over HTTP against a LibreSpeed server | none |
 | **Ookla** | the official `speedtest` CLI, which must be present in the image | none |
 
-Provider-specific fields: `server_url` (Cloudflare and LibreSpeed), `server_id` (optional — leave empty to let the provider choose).
+**Choosing a test server.** The form offers two dropdowns, both defaulting to **Choose automatically**:
+
+- **Test Server** — the servers of the selected provider, labelled `Sponsor — Location`. For Ookla the list comes from speedtest.net's own server list; for LibreSpeed from the community list of public instances. Both are fetched in the background and cached.
+- **Server URL** — the same servers by address. It overrides the server id; a server picked here keeps its own endpoint paths, which differ per LibreSpeed instance.
+
+*Choose automatically* means: the Ookla CLI picks the best server itself, and Cloudflare picks the nearest point of presence. LibreSpeed has no such logic, so the fastest of the listed servers is used — the same rule `librespeed-cli` applies.
+
+A **Custom Server URL** field sits below the dropdowns for a server that is not in the list (a LibreSpeed instance on your own network, for example). It expects the directory that holds `garbage.php` and `empty.php`, and takes precedence over both dropdowns.
 
 **Bandwidth guard.** A speedtest moves real traffic, so three fields bound it: `min_interval_seconds` (default 300) is the minimum gap between two tests on the same interface — a test requested earlier is *skipped*, not queued; `max_duration_seconds` (default 60) caps one run; `max_bytes` (default 100 MB) caps the bytes moved per run. An operator-triggered run from the Actions page bypasses the interval, but still respects the other two.
 
@@ -361,6 +368,7 @@ wan-ip-check/
 ├── action_speedtest.go            # SpeedTest (throughput + latency of a WAN)
 ├── action_speedtest_test.go       # SpeedTest validation, measurement, guard tests
 ├── speedtest_providers.go         # Cloudflare / LibreSpeed / Ookla providers
+├── speedtest_servers.go           # Provider server lists (Ookla, LibreSpeed)
 ├── crypto.go                      # AES-256-GCM
 ├── server.go                      # HTTP server, routing, middleware
 ├── mcp_server.go                  # MCP server (2026-07-28 spec) registration + transports
@@ -383,6 +391,7 @@ wan-ip-check/
 │       ├── egress_fields.html
 │       ├── cloudflare_dns_fields.html
 │       ├── config_fields.html
+│       ├── speedtest_fields.html
 │       └── test_route_result.html
 ├── static/                        # CSS + HTMX 2.0.4 (embedded)
 ├── Dockerfile

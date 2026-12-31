@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,6 +125,7 @@ func formatActionResult(raw string) string {
 // SpeedTestExecutor measures throughput and latency of a WAN interface.
 type SpeedTestExecutor struct {
 	baseClient *http.Client
+	servers    *speedTestServerCache
 
 	// mu guards lastRuns, the bandwidth guard's record of when each WAN
 	// interface was last measured.
@@ -136,8 +138,128 @@ type SpeedTestExecutor struct {
 func NewSpeedTestExecutor(baseClient *http.Client) *SpeedTestExecutor {
 	return &SpeedTestExecutor{
 		baseClient: baseClient,
+		servers:    newSpeedTestServerCache(),
 		lastRuns:   map[int64]time.Time{},
 	}
+}
+
+// Servers returns the test servers a provider offers. The list is fetched
+// on demand and cached; a fetch failure yields an empty list, which leaves
+// the form with the "choose automatically" option only.
+func (e *SpeedTestExecutor) Servers(ctx context.Context, provider string) []SpeedTestServer {
+	if provider == SpeedTestProviderCloudflare {
+		return nil
+	}
+	return e.servers.list(ctx, e.baseClient, provider)
+}
+
+// RefreshServers refreshes the cached server lists in the background. It is
+// called at startup so the first form render already has a list.
+func (e *SpeedTestExecutor) RefreshServers(ctx context.Context) {
+	for _, provider := range []string{SpeedTestProviderOokla, SpeedTestProviderLibreSpeed} {
+		go func(p string) {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			e.Servers(ctx, p)
+		}(provider)
+	}
+}
+
+// CustomFormTemplate returns the partial that renders the SpeedTest form.
+// The server pickers depend on the selected provider, so they cannot be
+// expressed as static schema fields.
+func (e *SpeedTestExecutor) CustomFormTemplate() string { return "speedtest-fields" }
+
+// speedTestServerOption is one entry of a server picker.
+type speedTestServerOption struct {
+	Value string
+	Label string
+}
+
+// PrepareFormView injects the server list of the selected provider into the
+// form values, so the pickers can offer the provider's servers.
+func (e *SpeedTestExecutor) PrepareFormView(values map[string]interface{}) map[string]interface{} {
+	if values == nil {
+		values = map[string]interface{}{}
+	}
+	provider := speedTestFormProvider(values["provider"])
+	serverID := speedTestFormString(values["server_id"])
+	serverURL := speedTestFormString(values["server_url"])
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	view := e.formValues(ctx, provider, serverID, serverURL)
+	// Keep the guard fields, which the form renders from the raw config,
+	// falling back to the preferred defaults.
+	for key, fallback := range map[string]string{
+		"min_interval_seconds": strconv.Itoa(speedTestDefaultMinIntervalSecs),
+		"max_duration_seconds": strconv.Itoa(speedTestDefaultMaxDurationSecs),
+		"max_bytes":            strconv.Itoa(speedTestDefaultMaxBytes),
+	} {
+		if v, ok := values[key]; ok && speedTestFormString(v) != "" {
+			view[key] = v
+			continue
+		}
+		view[key] = fallback
+	}
+	return view
+}
+
+// formValues builds the data the SpeedTest form renders: the provider's
+// server list and the options of the two server pickers.
+func (e *SpeedTestExecutor) formValues(ctx context.Context, provider, serverID, serverURL string) map[string]interface{} {
+	servers := e.Servers(ctx, provider)
+
+	idOptions := []speedTestServerOption{{Value: "", Label: "Choose automatically"}}
+	urlOptions := []speedTestServerOption{{Value: "", Label: "Choose automatically"}}
+	listed := false
+	for _, s := range servers {
+		idOptions = append(idOptions, speedTestServerOption{Value: s.ID, Label: s.Label()})
+		if target := s.Target(); target != "" {
+			urlOptions = append(urlOptions, speedTestServerOption{Value: target, Label: s.Label()})
+			if target == serverURL {
+				listed = true
+			}
+		}
+	}
+
+	// A stored URL that is not in the list stays selectable, and is offered
+	// as the custom URL so it is not lost on save.
+	custom := ""
+	if serverURL != "" && !listed {
+		urlOptions = append(urlOptions, speedTestServerOption{Value: serverURL, Label: serverURL + " (custom)"})
+		custom = serverURL
+	}
+
+	return map[string]interface{}{
+		"provider":           provider,
+		"servers":            servers,
+		"server_id":          serverID,
+		"server_url":         serverURL,
+		"server_url_custom":  custom,
+		"server_id_options":  idOptions,
+		"server_url_options": urlOptions,
+	}
+}
+
+// speedTestFormProvider normalizes the provider value of a form.
+func speedTestFormProvider(value interface{}) string {
+	provider := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", value)))
+	switch provider {
+	case SpeedTestProviderOokla, SpeedTestProviderLibreSpeed, SpeedTestProviderCloudflare:
+		return provider
+	default:
+		return SpeedTestProviderCloudflare
+	}
+}
+
+// speedTestFormString reads a string value from the form values.
+func speedTestFormString(value interface{}) string {
+	if s, ok := value.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
 }
 
 func (e *SpeedTestExecutor) Type() string { return SpeedTestType }
@@ -201,9 +323,6 @@ func (e *SpeedTestExecutor) ValidateConfig(raw json.RawMessage) error {
 			return err
 		}
 	}
-	if cfg.provider() == SpeedTestProviderLibreSpeed && cfg.ServerURL == "" {
-		return fmt.Errorf("server_url is required for the LibreSpeed provider")
-	}
 	if cfg.MinIntervalSeconds < 0 || cfg.MaxDurationSeconds < 0 || cfg.MaxBytes < 0 {
 		return fmt.Errorf("bandwidth guard values must not be negative")
 	}
@@ -238,6 +357,145 @@ func validateSpeedTestURL(raw string) error {
 		return fmt.Errorf("server_url must not contain credentials")
 	}
 	return nil
+}
+
+// resolveTarget works out which test server a measurement runs against.
+//
+// An explicit server URL wins over a server id. A server id is resolved
+// against the provider's server list, which is also where a LibreSpeed
+// server's endpoint paths come from. With neither selected the provider
+// picks the server itself.
+func (e *SpeedTestExecutor) resolveTarget(ctx context.Context, cfg speedTestConfig, egress EgressConfig) (speedTestTarget, error) {
+	target := speedTestTarget{}
+	provider := cfg.provider()
+
+	if url := strings.TrimSpace(cfg.ServerURL); url != "" {
+		if provider == SpeedTestProviderOokla {
+			// The Ookla picker stores the host:port of the server.
+			target.Host = url
+			return target, nil
+		}
+		target.URL = url
+		// A server picked from the list keeps its own endpoint paths,
+		// which differ per server.
+		if srv, ok := e.servers.findByTarget(e.Servers(ctx, provider), url); ok {
+			target.DownloadPath = srv.DownloadPath
+			target.UploadPath = srv.UploadPath
+			target.PingPath = srv.PingPath
+		}
+		return target, nil
+	}
+
+	servers := e.Servers(ctx, provider)
+
+	if id := strings.TrimSpace(cfg.ServerID); id != "" {
+		target.ServerID = id
+		srv, ok := e.servers.find(servers, id)
+		if !ok {
+			if provider == SpeedTestProviderOokla {
+				// The CLI can address an unknown server id on its own.
+				return target, nil
+			}
+			return target, fmt.Errorf("server id %q is not in the %s server list — pick a server from the list or enter its URL", id, provider)
+		}
+		if provider == SpeedTestProviderOokla {
+			target.Host = srv.Host
+			return target, nil
+		}
+		target.URL = srv.URL
+		target.DownloadPath = srv.DownloadPath
+		target.UploadPath = srv.UploadPath
+		target.PingPath = srv.PingPath
+		return target, nil
+	}
+
+	// Nothing selected: the provider picks. The Ookla CLI does that on its
+	// own; LibreSpeed has no such logic, so the fastest of the listed
+	// servers is used, the way librespeed-cli picks one.
+	if provider == SpeedTestProviderLibreSpeed && len(servers) > 0 {
+		srv := e.pickFastestLibreServer(ctx, servers, egress)
+		target.ServerID = srv.ID
+		target.URL = srv.URL
+		target.DownloadPath = srv.DownloadPath
+		target.UploadPath = srv.UploadPath
+		target.PingPath = srv.PingPath
+	}
+	return target, nil
+}
+
+// pickFastestLibreServer probes the first servers of the list and returns
+// the one with the lowest latency. The list is ordered by name, not by
+// distance, so the first entry is not necessarily a good choice.
+func (e *SpeedTestExecutor) pickFastestLibreServer(ctx context.Context, servers []SpeedTestServer, egress EgressConfig) SpeedTestServer {
+	const (
+		candidates   = 5
+		probeTimeout = 2 * time.Second
+	)
+
+	type result struct {
+		server  SpeedTestServer
+		latency time.Duration
+	}
+	results := make(chan result, candidates)
+
+	var wg sync.WaitGroup
+	for i := 0; i < len(servers) && i < candidates; i++ {
+		srv := servers[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+			defer cancel()
+			client, cleanup, err := buildEgressClient(egress, e.baseClient, probeTimeout)
+			if err != nil {
+				return
+			}
+			defer cleanup()
+			path := firstNonEmpty(srv.PingPath, "empty.php")
+			latency, err := measurePing(probeCtx, client, srv.URL+"/"+path, 1)
+			if err != nil {
+				return
+			}
+			results <- result{server: srv, latency: time.Duration(latency * float64(time.Millisecond))}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	best := servers[0]
+	bestLatency := time.Duration(0)
+	found := false
+	for r := range results {
+		if !found || r.latency < bestLatency {
+			best = r.server
+			bestLatency = r.latency
+			found = true
+		}
+	}
+	return best
+}
+
+// ParseForm builds the SpeedTest config from the submitted form. The server
+// pickers are dropdowns, but an operator may still point the action at
+// their own server, so a free-text URL is accepted next to them.
+func (e *SpeedTestExecutor) ParseForm(values url.Values) (json.RawMessage, error) {
+	serverURL := strings.TrimSpace(values.Get("config_server_url"))
+	if serverURL == "" {
+		serverURL = strings.TrimSpace(values.Get("config_server_url_custom"))
+	}
+	cfg := map[string]interface{}{
+		"provider":             values.Get("config_provider"),
+		"server_url":           serverURL,
+		"server_id":            strings.TrimSpace(values.Get("config_server_id")),
+		"min_interval_seconds": values.Get("config_min_interval_seconds"),
+		"max_duration_seconds": values.Get("config_max_duration_seconds"),
+		"max_bytes":            values.Get("config_max_bytes"),
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("building speedtest config: %w", err)
+	}
+	return data, nil
 }
 
 // Execute runs the measurement synchronously. The dispatcher uses
@@ -326,6 +584,11 @@ func (e *SpeedTestExecutor) measure(ctx context.Context, event IPEvent, cfg spee
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	target, err := e.resolveTarget(ctx, cfg, event.Egress)
+	if err != nil {
+		return SpeedTestResult{}, err
+	}
+
 	// The HTTP client timeout is a safety net slightly above the run
 	// deadline; the context deadline is what actually bounds the run.
 	client, cleanup, err := buildEgressClient(event.Egress, e.baseClient, timeout+15*time.Second)
@@ -334,7 +597,7 @@ func (e *SpeedTestExecutor) measure(ctx context.Context, event IPEvent, cfg spee
 	}
 	defer cleanup()
 
-	m, err := provider.Measure(ctx, client, cfg, event.Egress)
+	m, err := provider.Measure(ctx, client, cfg, event.Egress, target)
 	if err != nil {
 		return SpeedTestResult{}, err
 	}

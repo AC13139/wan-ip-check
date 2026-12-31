@@ -96,7 +96,8 @@ func main() {
 	registry.Register(&CFGatewayExecutor{client: directClient})
 	registry.Register(&DiscordExecutor{client: proxyClient})
 	registry.Register(&WebhookExecutor{client: directClient})
-	registry.Register(NewSpeedTestExecutor(directClient))
+	speedTest := NewSpeedTestExecutor(directClient)
+	registry.Register(speedTest)
 
 	app := &App{
 		boot:         boot,
@@ -107,6 +108,10 @@ func main() {
 		proxyClient:  proxyClient,
 		logger:       logger,
 	}
+
+	// Warm the test-server lists in the background, so the first render of
+	// the SpeedTest form already offers the provider's servers.
+	speedTest.RefreshServers(context.Background())
 
 	// Log startup info
 	wanInterfaces, _ := db.ListWANInterfaces()

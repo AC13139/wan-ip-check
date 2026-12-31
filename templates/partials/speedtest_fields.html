@@ -1,0 +1,94 @@
+{{define "speedtest-fields"}}
+{{$provider := index . "provider"}}
+{{$serverID := index . "server_id"}}
+{{$minInterval := index . "min_interval_seconds"}}
+{{$maxDuration := index . "max_duration_seconds"}}
+{{$maxBytes := index . "max_bytes"}}
+<div class="form-group">
+  <label class="form-label">SpeedTest Provider *</label>
+  <select name="config_provider" id="st-provider" class="form-select"
+          hx-get="/ui/speedtest-servers" hx-target="#st-server-fields"
+          hx-trigger="change" hx-swap="innerHTML"
+          hx-include="#st-server-fields select">
+    <option value="ookla" {{if eq $provider "ookla"}}selected{{end}}>Ookla</option>
+    <option value="cloudflare" {{if eq $provider "cloudflare"}}selected{{end}}>Cloudflare</option>
+    <option value="librespeed" {{if eq $provider "librespeed"}}selected{{end}}>LibreSpeed</option>
+  </select>
+  <div class="form-help">Ookla uses the official speedtest CLI (no account needed); Cloudflare and LibreSpeed are measured natively over HTTP.</div>
+</div>
+
+<div id="st-server-fields">
+  {{template "speedtest-server-fields" .}}
+</div>
+
+<div class="form-group">
+  <label class="form-label">Min interval (seconds)</label>
+  <input type="number" name="config_min_interval_seconds" class="form-input mono" min="0"
+         value="{{$minInterval}}"
+         placeholder="300"
+         title="Bandwidth guard: the minimum gap between two tests. A test requested earlier is skipped, not queued. Use 1 to allow a test on every check.">
+  <div class="form-help">Bandwidth guard: the minimum gap between two tests. A test requested earlier is skipped, not queued. Use 1 to allow a test on every check.</div>
+</div>
+
+<div class="form-group">
+  <label class="form-label">Max duration (seconds)</label>
+  <input type="number" name="config_max_duration_seconds" class="form-input mono" min="0"
+         value="{{$maxDuration}}"
+         placeholder="60"
+         title="Bandwidth guard: the hard cap on one run. The measurement reports what was transferred within the cap.">
+  <div class="form-help">Bandwidth guard: the hard cap on one run. The measurement reports what was transferred within the cap.</div>
+</div>
+
+<div class="form-group">
+  <label class="form-label">Max bytes per test</label>
+  <input type="number" name="config_max_bytes" class="form-input mono" min="0"
+         value="{{$maxBytes}}"
+         placeholder="100000000"
+         title="Bandwidth guard: the cap on bytes transferred per run, in each direction.">
+  <div class="form-help">Bandwidth guard: the cap on bytes transferred per run, in each direction.</div>
+</div>
+{{end}}
+
+{{define "speedtest-server-fields"}}
+{{$provider := index . "provider"}}
+{{$serverID := index . "server_id"}}
+{{$serverURL := index . "server_url"}}
+{{if eq $provider "cloudflare"}}
+<div class="form-group">
+  <label class="form-label">Test Server</label>
+  <select class="form-select" disabled>
+    <option value="" selected>Choose automatically</option>
+  </select>
+  <div class="form-help">Cloudflare picks the nearest point of presence automatically.</div>
+</div>
+{{else}}
+<div class="form-group">
+  <label class="form-label">Test Server</label>
+  <select name="config_server_id" class="form-select">
+    {{range $o := index . "server_id_options"}}
+    <option value="{{$o.Value}}" {{if eq $o.Value $serverID}}selected{{end}}>{{$o.Label}}</option>
+    {{end}}
+  </select>
+  <div class="form-help">The provider picks the closest server when none is selected.</div>
+</div>
+
+<div class="form-group">
+  <label class="form-label">Server URL</label>
+  <select name="config_server_url" class="form-select">
+    {{range $o := index . "server_url_options"}}
+    <option value="{{$o.Value}}" {{if eq $o.Value $serverURL}}selected{{end}}>{{$o.Label}}</option>
+    {{end}}
+  </select>
+  <div class="form-help">Overrides the selected server. Leave it on automatic to use the server above.</div>
+</div>
+
+<div class="form-group">
+  <label class="form-label">Custom Server URL</label>
+  <input type="text" name="config_server_url_custom" class="form-input mono"
+         value="{{index . "server_url_custom"}}"
+         placeholder="https://your-librespeed.example.net/backend"
+         title="For a test server that is not in the list. The directory that holds garbage.php and empty.php. Takes precedence over the dropdown above.">
+  <div class="form-help">For a test server that is not in the list — the directory that holds <span class="mono">garbage.php</span> and <span class="mono">empty.php</span>. Takes precedence over the dropdown above.</div>
+</div>
+{{end}}
+{{end}}
