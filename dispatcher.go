@@ -411,8 +411,23 @@ func (d *Dispatcher) checkWANInterface(ctx context.Context, wanInterfaceID int64
 
 	oldIP := state.LastObservedIP
 
+	// newEvent builds an event for this WAN interface. The egress config
+	// travels with it so action types that measure or fetch through the
+	// WAN's own path (e.g. SpeedTest) use it.
+	newEvent := func(eventType string) IPEvent {
+		return IPEvent{
+			WANInterfaceID:   wanInterfaceID,
+			WANInterfaceName: wi.Name,
+			EventType:        eventType,
+			OldIP:            oldIP,
+			NewIP:            newIP,
+			Timestamp:        now.UTC().Format(time.RFC3339),
+			Egress:           wi.Config.Egress,
+		}
+	}
+
 	if oldIP == "" {
-		// First run: save IP, no actions
+		// First run: save the IP, then report the successful check.
 		state.LastObservedIP = newIP
 		state.LastStatus = "ok"
 		state.LastSummaryDate = now.Format("2006-01-02")
@@ -421,6 +436,7 @@ func (d *Dispatcher) checkWANInterface(ctx context.Context, wanInterfaceID int64
 		}
 		logger.Info("first run, IP saved", "ip", newIP)
 		logCheck("ok", newIP, "")
+		d.executeActions(ctx, newEvent(EventIPCheckSuccess), logger)
 		return
 	}
 
@@ -444,12 +460,17 @@ func (d *Dispatcher) checkWANInterface(ctx context.Context, wanInterfaceID int64
 		event := IPEvent{
 			WANInterfaceID:   wanInterfaceID,
 			WANInterfaceName: wi.Name,
-			EventType:        "ip_changed",
+			EventType:        EventIPChanged,
 			OldIP:            oldIP,
 			NewIP:            newIP,
 			Timestamp:        now.UTC().Format(time.RFC3339),
+			Egress:           wi.Config.Egress,
 		}
 		d.executeActions(ctx, event, logger)
+		// The check succeeded — report it as well, so actions such as
+		// SpeedTest can run on every successful check, not only on a
+		// change.
+		d.executeActions(ctx, newEvent(EventIPCheckSuccess), logger)
 	} else {
 		// IP unchanged
 		state.LastStatus = "ok"
@@ -460,6 +481,10 @@ func (d *Dispatcher) checkWANInterface(ctx context.Context, wanInterfaceID int64
 		logCheck("ok", newIP, "")
 
 		d.checkDailySummary(ctx, wi, state, newIP, logger)
+
+		// The check succeeded — report it, so actions such as SpeedTest can
+		// run on every successful check, not only on a change.
+		d.executeActions(ctx, newEvent(EventIPCheckSuccess), logger)
 	}
 
 	// History retention is handled by the hourly sweep (#29). The old
@@ -503,10 +528,11 @@ func (d *Dispatcher) checkDailySummary(ctx context.Context, wi *WANInterface, st
 	event := IPEvent{
 		WANInterfaceID:   wi.ID,
 		WANInterfaceName: wi.Name,
-		EventType:        "ip_unchanged_daily",
+		EventType:        EventIPUnchangedDaily,
 		OldIP:            currentIP,
 		NewIP:            currentIP,
 		Timestamp:        time.Now().UTC().Format(time.RFC3339),
+		Egress:           wi.Config.Egress,
 	}
 	d.executeActions(ctx, event, logger)
 
@@ -536,7 +562,7 @@ func (d *Dispatcher) executeActions(ctx context.Context, event IPEvent, logger *
 		executor, err := d.registry.Get(wia.ActionType)
 		if err != nil {
 			actionLogger.Error("no executor registered", "error", err)
-			d.logRun(event, wia, "failed", "no executor for type: "+wia.ActionType)
+			d.logRun(event, wia, "failed", "no executor for type: "+wia.ActionType, "")
 			continue
 		}
 
@@ -544,17 +570,37 @@ func (d *Dispatcher) executeActions(ctx context.Context, event IPEvent, logger *
 		decryptedConfig, err := DecryptActionSecrets(wia.ActionConfigJSON, executor.SecretFields(), d.encKey)
 		if err != nil {
 			actionLogger.Error("failed to decrypt config", "error", err)
-			d.logRun(event, wia, "failed", "decrypt error: "+err.Error())
+			d.logRun(event, wia, "failed", "decrypt error: "+err.Error(), "")
+			continue
+		}
+
+		// Long-running action types (e.g. SpeedTest) must not hold up the
+		// check loop. They report their outcome when they finish.
+		if async, ok := executor.(AsyncActionExecutor); ok {
+			actionLogger.Info("executing action asynchronously")
+			// The run outlives the triggering check, so it must not inherit
+			// its cancellation.
+			runCtx := context.WithoutCancel(ctx)
+			async.ExecuteAsync(runCtx, event, decryptedConfig, func(status, message, result string) {
+				// A successful run carries its measurement in the result
+				// payload; repeating it as a message would only duplicate
+				// it in the error column.
+				errMsg := message
+				if status == "success" {
+					errMsg = ""
+				}
+				d.logRun(event, wia, status, errMsg, result)
+			})
 			continue
 		}
 
 		actionLogger.Info("executing action")
 		if err := executor.Execute(ctx, event, decryptedConfig); err != nil {
 			actionLogger.Error("action failed", "error", err)
-			d.logRun(event, wia, "failed", err.Error())
+			d.logRun(event, wia, "failed", err.Error(), "")
 		} else {
 			actionLogger.Info("action succeeded")
-			d.logRun(event, wia, "success", "")
+			d.logRun(event, wia, "success", "", "")
 		}
 	}
 }
@@ -610,35 +656,39 @@ func (d *Dispatcher) retryFailed(ctx context.Context, wanInterfaceID int64, curr
 			Timestamp:        time.Now().UTC().Format(time.RFC3339),
 		}
 
-		if err := executor.Execute(ctx, event, decryptedConfig); err != nil {
-			logger.Warn("retry still failed", "action_id", run.ActionID, "error", err)
-			// Bump retry_count on the ORIGINAL row so we eventually hit
-			// the cap and stop retrying (#36).
-			newCount, countErr := d.db.IncrementRetryCount(run.ID)
-			if countErr != nil {
-				logger.Error("failed to increment retry_count", "run_id", run.ID, "error", countErr)
-			}
-			// Record the retry attempt so the History timeline shows it.
-			d.db.LogRetryAttempt(&ActionRun{
-				WANInterfaceID: wanInterfaceID,
-				ActionID:       run.ActionID,
-				EventType:      run.EventType,
-				OldIP:          run.OldIP,
-				NewIP:          currentIP,
-				Status:         "retry_failed",
-				ErrorMsg:       err.Error(),
-			})
-			// If this was the last allowed attempt, mark abandoned now so
-			// the very next cron tick skips it (rather than waiting for
-			// the pre-flight check above to notice).
-			if newCount >= maxRetries {
-				logger.Warn("reached max retries, abandoning",
-					"action_id", run.ActionID, "retries", newCount)
-				if mErr := d.db.MarkAbandoned(run.ID, err.Error()); mErr != nil {
-					logger.Error("failed to mark abandoned", "run_id", run.ID, "error", mErr)
+		// handleOutcome records the retry attempt and updates the retry
+		// bookkeeping on the original run row.
+		handleOutcome := func(runErr error, result string) {
+			if runErr != nil {
+				logger.Warn("retry still failed", "action_id", run.ActionID, "error", runErr)
+				// Bump retry_count on the ORIGINAL row so we eventually hit
+				// the cap and stop retrying (#36).
+				newCount, countErr := d.db.IncrementRetryCount(run.ID)
+				if countErr != nil {
+					logger.Error("failed to increment retry_count", "run_id", run.ID, "error", countErr)
 				}
+				// Record the retry attempt so the History timeline shows it.
+				d.db.LogRetryAttempt(&ActionRun{
+					WANInterfaceID: wanInterfaceID,
+					ActionID:       run.ActionID,
+					EventType:      run.EventType,
+					OldIP:          run.OldIP,
+					NewIP:          currentIP,
+					Status:         "retry_failed",
+					ErrorMsg:       runErr.Error(),
+				})
+				// If this was the last allowed attempt, mark abandoned now so
+				// the very next cron tick skips it (rather than waiting for
+				// the pre-flight check above to notice).
+				if newCount >= maxRetries {
+					logger.Warn("reached max retries, abandoning",
+						"action_id", run.ActionID, "retries", newCount)
+					if mErr := d.db.MarkAbandoned(run.ID, runErr.Error()); mErr != nil {
+						logger.Error("failed to mark abandoned", "run_id", run.ID, "error", mErr)
+					}
+				}
+				return
 			}
-		} else {
 			logger.Info("retry succeeded", "action_id", run.ActionID)
 			d.db.LogRetryAttempt(&ActionRun{
 				WANInterfaceID: wanInterfaceID,
@@ -647,9 +697,28 @@ func (d *Dispatcher) retryFailed(ctx context.Context, wanInterfaceID int64, curr
 				OldIP:          run.OldIP,
 				NewIP:          currentIP,
 				Status:         "retry_success",
+				Result:         result,
 			})
 			d.db.ClearRetryFlag(run.ID)
 		}
+
+		// Long-running action types report their outcome later; the retry
+		// bookkeeping happens in the callback.
+		if async, ok := executor.(AsyncActionExecutor); ok {
+			async.ExecuteAsync(context.WithoutCancel(ctx), event, decryptedConfig, func(status, message, result string) {
+				switch status {
+				case "success":
+					handleOutcome(nil, result)
+				case "skipped":
+					logger.Info("retry skipped", "action_id", run.ActionID, "reason", message)
+				default:
+					handleOutcome(fmt.Errorf("%s", message), "")
+				}
+			})
+			continue
+		}
+
+		handleOutcome(executor.Execute(ctx, event, decryptedConfig), "")
 	}
 }
 
@@ -695,7 +764,7 @@ func (d *Dispatcher) getWANInterfaceLock(wanInterfaceID int64) *sync.Mutex {
 	return mu
 }
 
-func (d *Dispatcher) logRun(event IPEvent, wia WANInterfaceAction, status, errMsg string) {
+func (d *Dispatcher) logRun(event IPEvent, wia WANInterfaceAction, status, errMsg, result string) {
 	run := &ActionRun{
 		WANInterfaceID: event.WANInterfaceID,
 		ActionID:       wia.ActionID,
@@ -705,6 +774,7 @@ func (d *Dispatcher) logRun(event IPEvent, wia WANInterfaceAction, status, errMs
 		Status:         status,
 		NeedsRetry:     status == "failed",
 		ErrorMsg:       errMsg,
+		Result:         result,
 	}
 	if err := d.db.LogActionRun(run); err != nil {
 		d.logger.Error("failed to log action run", "error", err)

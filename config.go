@@ -154,7 +154,7 @@ func seedActions(db *DB, wanInterfaceID int64, encKey []byte, logger *slog.Logge
 		if err != nil {
 			logger.Warn("failed to create Discord action", "error", err)
 		} else {
-			db.LinkAction(&WANInterfaceAction{WANInterfaceID: wanInterfaceID, ActionID: actionID, TriggerOn: "both", Enabled: true})
+			db.LinkAction(&WANInterfaceAction{WANInterfaceID: wanInterfaceID, ActionID: actionID, TriggerOn: EventIPChanged + "," + EventIPUnchangedDaily, Enabled: true})
 			logger.Info("created Discord action", "id", actionID)
 		}
 	}
@@ -191,7 +191,7 @@ func seedActions(db *DB, wanInterfaceID int64, encKey []byte, logger *slog.Logge
 		if err != nil {
 			logger.Warn("failed to create CF DNS action", "error", err)
 		} else {
-			db.LinkAction(&WANInterfaceAction{WANInterfaceID: wanInterfaceID, ActionID: actionID, TriggerOn: "ip_changed", Enabled: true})
+			db.LinkAction(&WANInterfaceAction{WANInterfaceID: wanInterfaceID, ActionID: actionID, TriggerOn: EventIPChanged, Enabled: true})
 			logger.Info("created Cloudflare DNS action", "id", actionID)
 		}
 	}
@@ -218,7 +218,7 @@ func seedActions(db *DB, wanInterfaceID int64, encKey []byte, logger *slog.Logge
 		if err != nil {
 			logger.Warn("failed to create CF Gateway action", "error", err)
 		} else {
-			db.LinkAction(&WANInterfaceAction{WANInterfaceID: wanInterfaceID, ActionID: actionID, TriggerOn: "ip_changed", Enabled: true})
+			db.LinkAction(&WANInterfaceAction{WANInterfaceID: wanInterfaceID, ActionID: actionID, TriggerOn: EventIPChanged, Enabled: true})
 			logger.Info("created Cloudflare Gateway action", "id", actionID)
 		}
 	}

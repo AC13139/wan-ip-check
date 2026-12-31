@@ -479,6 +479,16 @@ func (s *Server) handleTestAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A speedtest measures a WAN interface's egress path — there is no
+	// meaningful standalone test.
+	if action.Type == SpeedTestType {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": false,
+			"error":   "SpeedTest measures a WAN interface — link the action to a WAN interface and run it from there",
+		})
+		return
+	}
+
 	// Decrypt config for execution
 	decryptedConfig, err := DecryptActionSecrets(action.ConfigJSON, executor.SecretFields(), s.app.encKey)
 	if err != nil {
@@ -492,7 +502,7 @@ func (s *Server) handleTestAction(w http.ResponseWriter, r *http.Request) {
 	testIP := "203.0.113.1" // RFC 5737 TEST-NET-3, safe for test messages
 	event := IPEvent{
 		WANInterfaceName: "Test",
-		EventType:        "ip_changed",
+		EventType:        EventIPChanged,
 		OldIP:            "203.0.113.0",
 		NewIP:            testIP,
 		Timestamp:        time.Now().UTC().Format(time.RFC3339),
@@ -587,7 +597,7 @@ func (s *Server) handleSetWANInterfaceActions(w http.ResponseWriter, r *http.Req
 	for i := range links {
 		links[i].WANInterfaceID = id
 		if links[i].TriggerOn == "" {
-			links[i].TriggerOn = "ip_changed"
+			links[i].TriggerOn = EventIPChanged
 		}
 		links[i].Enabled = true
 		links[i].RunOrder = i

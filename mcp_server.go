@@ -120,6 +120,21 @@ func (m *MCPServer) registerTools() {
 	)
 
 	m.mcp.AddTool(
+		mcp.NewTool("get_speedtest_results",
+			mcp.WithDescription("Latest SpeedTest measurement (ping, download, upload) per WAN interface. Only measurements taken against the WAN's current IP are returned."),
+			mcp.WithTitleAnnotation("Get SpeedTest Results"),
+			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithDestructiveHintAnnotation(false),
+			mcp.WithIdempotentHintAnnotation(true),
+			mcp.WithOpenWorldHintAnnotation(false),
+			mcp.WithNumber("wan_id",
+				mcp.Description("Numeric WAN interface ID. Omit for every WAN interface."),
+			),
+		),
+		m.handleGetSpeedTestResults,
+	)
+
+	m.mcp.AddTool(
 		mcp.NewTool("get_settings",
 			mcp.WithDescription("Get non-secret runtime settings (daily summary time, timezone, retention TTLs). Does not include API tokens or webhooks."),
 			mcp.WithTitleAnnotation("Get Settings"),

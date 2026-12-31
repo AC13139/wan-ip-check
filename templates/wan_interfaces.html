@@ -44,6 +44,21 @@
         <span class="text-warning text-sm"><strong>Note:</strong> {{.IPAdvisory}}</span>
       </div>
       {{end}}
+      {{if .SpeedTest}}
+      <div class="wi-speedtest-row mono-sm" title="Latest SpeedTest measurement{{if .SpeedTest.Age}}, {{.SpeedTest.Age}}{{end}}">
+        <span class="text-muted">ping</span>
+        <span>{{printf "%.1f" .SpeedTest.PingMs}} ms</span>
+        <span class="text-muted">↓</span>
+        <span>{{printf "%.1f" .SpeedTest.DownloadMbps}} Mbps</span>
+        <span class="text-muted">↑</span>
+        <span>{{printf "%.1f" .SpeedTest.UploadMbps}} Mbps</span>
+        {{if .SpeedTest.Age}}<span class="text-muted">· {{.SpeedTest.Age}}</span>{{end}}
+      </div>
+      {{else if .HasSpeedTestAction}}
+      <div class="wi-speedtest-row mono-sm text-muted">
+        no SpeedTest measurement for the current IP yet
+      </div>
+      {{end}}
     </div>
     <div class="card-footer">
       <a href="/wan-interfaces/{{.WANInterface.ID}}" class="btn btn-sm btn-secondary">Edit</a>

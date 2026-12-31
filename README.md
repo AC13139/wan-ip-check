@@ -139,9 +139,35 @@ POST / PUT / PATCH / GET to any URL with JSON headers and a Go-template body.
 
 Available fields: `{{.NewIP}}`, `{{.OldIP}}`, `{{.WANInterfaceName}}`, `{{.Event}}`, `{{.Timestamp}}`. Wrap with `{{json .Field}}` for safe JSON escaping.
 
+### SpeedTest
+
+Measures the throughput and latency of a WAN interface: ping, download Mbps and upload Mbps. The measurement runs **through that WAN's own egress path**, so a policy-routed (gateway-mode) WAN is measured on its own gateway and not on the host's default route.
+
+Pick a provider:
+
+| Provider | How it is measured | Credentials |
+|---|---|---|
+| **Cloudflare** | natively over HTTP against the public speed-test endpoints | none |
+| **LibreSpeed** | natively over HTTP against your own LibreSpeed server (`server_url` required) | none |
+| **Ookla** | the official `speedtest` CLI, which must be present in the image | none |
+
+Provider-specific fields: `server_url` (Cloudflare and LibreSpeed), `server_id` (optional — leave empty to let the provider choose).
+
+**Bandwidth guard.** A speedtest moves real traffic, so three fields bound it: `min_interval_seconds` (default 300) is the minimum gap between two tests on the same interface — a test requested earlier is *skipped*, not queued; `max_duration_seconds` (default 60) caps one run; `max_bytes` (default 100 MB) caps the bytes moved per run. An operator-triggered run from the Actions page bypasses the interval, but still respects the other two.
+
+The latest successful measurement is shown on the WAN interface card (`ping`, `↓`, `↑`) and in the History timeline. It is only shown while it still describes the WAN's **current** IP — after an IP change the card says it has no measurement for the current IP yet.
+
+Note: the Ookla CLI opens its own sockets and cannot carry the routing mark that selects a policy-routed (gateway mode) WAN, so that provider refuses to run against such an interface instead of reporting a number from the wrong path.
+
 ## Triggers
 
-Each action has a **Triggers** card: *"Triggered by `<WAN>` when `<event>`"*, one row per WAN that should fire it. Events: IP changes, Daily summary (no change), or Both. Multi-WAN actions (Discord aggregate notifications) just add more rows with `+ Add trigger`.
+Each action has a **Triggers** card: *"Triggered by `<WAN>` when `<event>`"*, one row per WAN that should fire it. The event selector is a **multi-select** — one link can fire on any combination of:
+
+- **IP changes**
+- **Daily summary** (no change)
+- **Every successful IP check** — fires after each successful check, whether or not the public IP changed. This is what SpeedTest uses to measure on a schedule.
+
+Multi-WAN actions (Discord aggregate notifications) just add more rows with `+ Add trigger`.
 
 The WAN edit form also has a **Linked Actions** section — same join table, same effect. Use it when creating a new WAN alongside several existing actions to bulk-link in one pass.
 
@@ -218,12 +244,13 @@ Same port as the Web UI on purpose: any reverse proxy in front of `7373` already
 |---|---|
 | `list_wan_interfaces` | Every WAN with current state, last IP, status, last check, last error |
 | `get_wan_status` | Full WAN detail with state |
-| `list_actions` | All configured actions (Discord / CF DNS / CF Gateway / Webhook) — **secrets masked** |
+| `list_actions` | All configured actions (Discord / CF DNS / CF Gateway / Webhook / SpeedTest) — **secrets masked** |
 | `get_recent_history` | Merged check + action-run timeline for one WAN, paginated |
 | `get_failed_actions` | Action runs queued for retry or abandoned after max retries |
+| `get_speedtest_results` | Latest SpeedTest measurement (ping, download, upload) per WAN interface |
 | `get_settings` | Non-secret settings + retention TTLs |
 
-All six tools declare `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false` so a client UI can safely render a read-only badge and never offer a "modify" button. Tool results include both `structuredContent` (modern clients) and a text fallback (legacy clients); tool errors use `isError: true`, distinct from JSON-RPC protocol errors.
+All seven tools declare `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false` so a client UI can safely render a read-only badge and never offer a "modify" button. Tool results include both `structuredContent` (modern clients) and a text fallback (legacy clients); tool errors use `isError: true`, distinct from JSON-RPC protocol errors.
 
 ### What's deliberately NOT exposed
 
@@ -331,6 +358,9 @@ wan-ip-check/
 ├── action_cfgateway.go            # Cloudflare Zero Trust Gateway
 ├── action_discord.go              # Discord webhook
 ├── action_webhook.go              # HTTP webhook with template body
+├── action_speedtest.go            # SpeedTest (throughput + latency of a WAN)
+├── action_speedtest_test.go       # SpeedTest validation, measurement, guard tests
+├── speedtest_providers.go         # Cloudflare / LibreSpeed / Ookla providers
 ├── crypto.go                      # AES-256-GCM
 ├── server.go                      # HTTP server, routing, middleware
 ├── mcp_server.go                  # MCP server (2026-07-28 spec) registration + transports

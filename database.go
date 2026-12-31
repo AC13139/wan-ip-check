@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -58,7 +59,113 @@ func (db *DB) migrate() error {
 	if err := db.migrateAddRetryCount(); err != nil {
 		return fmt.Errorf("adding retry_count column: %w", err)
 	}
+	if err := db.migrateAddActionRunResult(); err != nil {
+		return fmt.Errorf("adding result column: %w", err)
+	}
+	if err := db.migrateActionTriggers(); err != nil {
+		return fmt.Errorf("migrating action triggers: %w", err)
+	}
 	return nil
+}
+
+// migrateAddActionRunResult adds the result column to action_runs on
+// databases created before the column existed. It carries the structured
+// payload (JSON) of action types that return measurements, e.g. SpeedTest.
+// Idempotent.
+func (db *DB) migrateAddActionRunResult() error {
+	var n string
+	err := db.conn.QueryRow(
+		"SELECT name FROM pragma_table_info(?) WHERE name = ?",
+		"action_runs", "result",
+	).Scan(&n)
+	if err == sql.ErrNoRows {
+		db.logger.Info("migrating: adding result column to action_runs")
+		_, err = db.conn.Exec("ALTER TABLE action_runs ADD COLUMN result TEXT")
+		return err
+	}
+	return err
+}
+
+// migrateActionTriggers moves the single-valued trigger_on column on
+// wan_interface_actions into the normalized wan_interface_action_triggers
+// table, so a single link can subscribe to several event types. The legacy
+// "both" value expands into ip_changed and ip_unchanged_daily. Idempotent —
+// safe to run on already-migrated databases.
+func (db *DB) migrateActionTriggers() error {
+	var n string
+	err := db.conn.QueryRow(
+		"SELECT name FROM pragma_table_info(?) WHERE name = ?",
+		"wan_interface_actions", "trigger_on",
+	).Scan(&n)
+	if err == sql.ErrNoRows {
+		return nil // already migrated
+	}
+	if err != nil {
+		return err
+	}
+
+	db.logger.Info("migrating: moving action triggers to wan_interface_action_triggers")
+
+	type legacyLink struct {
+		wanInterfaceID int64
+		actionID       int64
+		events         []string
+	}
+	var links []legacyLink
+
+	rows, err := db.conn.Query(
+		"SELECT wan_interface_id, action_id, trigger_on FROM wan_interface_actions",
+	)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var wanID, actionID int64
+		var raw string
+		if err := rows.Scan(&wanID, &actionID, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		var events []string
+		for _, part := range strings.Split(raw, ",") {
+			switch strings.TrimSpace(part) {
+			case EventIPChanged, EventIPUnchangedDaily, EventIPCheckSuccess:
+				events = append(events, strings.TrimSpace(part))
+			case "both":
+				events = append(events, EventIPChanged, EventIPUnchangedDaily)
+			}
+		}
+		if len(events) == 0 {
+			events = []string{EventIPChanged}
+		}
+		links = append(links, legacyLink{wanID, actionID, events})
+	}
+	rowErr := rows.Err()
+	rows.Close()
+	if rowErr != nil {
+		return rowErr
+	}
+
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, l := range links {
+		for _, ev := range l.events {
+			if _, err := tx.Exec(
+				`INSERT OR IGNORE INTO wan_interface_action_triggers (wan_interface_id, action_id, event_type)
+				 VALUES (?, ?, ?)`, l.wanInterfaceID, l.actionID, ev,
+			); err != nil {
+				return fmt.Errorf("copying trigger for action %d: %w", l.actionID, err)
+			}
+		}
+	}
+	if _, err := tx.Exec("ALTER TABLE wan_interface_actions DROP COLUMN trigger_on"); err != nil {
+		return fmt.Errorf("dropping trigger_on column: %w", err)
+	}
+	return tx.Commit()
 }
 
 // migrateAddRetryCount adds the retry_count column to action_runs on
@@ -212,10 +319,19 @@ CREATE TABLE IF NOT EXISTS actions (
 CREATE TABLE IF NOT EXISTS wan_interface_actions (
     wan_interface_id  INTEGER NOT NULL REFERENCES wan_interfaces(id) ON DELETE CASCADE,
     action_id         INTEGER NOT NULL REFERENCES actions(id) ON DELETE CASCADE,
-    trigger_on TEXT NOT NULL DEFAULT 'ip_changed',
     run_order  INTEGER NOT NULL DEFAULT 0,
     enabled    INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (wan_interface_id, action_id)
+);
+
+-- One row per event type a link subscribes to. A link may fire on any
+-- combination of ip_changed, ip_unchanged_daily and ip_check_success.
+CREATE TABLE IF NOT EXISTS wan_interface_action_triggers (
+    wan_interface_id INTEGER NOT NULL,
+    action_id        INTEGER NOT NULL,
+    event_type       TEXT NOT NULL,
+    PRIMARY KEY (wan_interface_id, action_id, event_type),
+    FOREIGN KEY (wan_interface_id, action_id) REFERENCES wan_interface_actions(wan_interface_id, action_id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS action_runs (
@@ -229,6 +345,7 @@ CREATE TABLE IF NOT EXISTS action_runs (
     needs_retry      INTEGER NOT NULL DEFAULT 0,
     retry_count      INTEGER NOT NULL DEFAULT 0,
     error_msg        TEXT,
+    result           TEXT,
     executed_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -508,14 +625,37 @@ func (db *DB) DeleteAction(id int64) error {
 // --- WAN Interface Actions (links) ---
 
 func (db *DB) LinkAction(wia *WANInterfaceAction) error {
-	_, err := db.conn.Exec(
-		`INSERT INTO wan_interface_actions (wan_interface_id, action_id, trigger_on, run_order, enabled)
-		 VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(wan_interface_id, action_id) DO UPDATE SET trigger_on = ?, run_order = ?, enabled = ?`,
-		wia.WANInterfaceID, wia.ActionID, wia.TriggerOn, wia.RunOrder, wia.Enabled,
-		wia.TriggerOn, wia.RunOrder, wia.Enabled,
-	)
-	return err
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(
+		`INSERT INTO wan_interface_actions (wan_interface_id, action_id, run_order, enabled)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(wan_interface_id, action_id) DO UPDATE SET run_order = excluded.run_order, enabled = excluded.enabled`,
+		wia.WANInterfaceID, wia.ActionID, wia.RunOrder, wia.Enabled,
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(
+		"DELETE FROM wan_interface_action_triggers WHERE wan_interface_id = ? AND action_id = ?",
+		wia.WANInterfaceID, wia.ActionID,
+	); err != nil {
+		return err
+	}
+	for _, ev := range NormalizeTriggerList(wia.TriggerOn) {
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO wan_interface_action_triggers (wan_interface_id, action_id, event_type)
+			 VALUES (?, ?, ?)`,
+			wia.WANInterfaceID, wia.ActionID, ev,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (db *DB) UnlinkAction(wanInterfaceID, actionID int64) error {
@@ -533,15 +673,21 @@ type ActionTrigger struct {
 	ActionID         int64
 	WANInterfaceID   int64
 	WANInterfaceName string
-	TriggerOn        string // ip_changed | ip_unchanged_daily | both
+	TriggerOn        string // comma-separated event types
 	RunOrder         int
 }
 
-// GetActionTriggers lists the triggers declared for a single action.
+// GetActionTriggers lists the triggers declared for a single action. Each
+// WAN interface appears once; TriggerOn holds its comma-separated event
+// types.
 func (db *DB) GetActionTriggers(actionID int64) ([]ActionTrigger, error) {
 	rows, err := db.conn.Query(
 		`SELECT wia.wan_interface_id, COALESCE(wi.name, '?') AS wan_name,
-		        wia.trigger_on, wia.run_order
+		        COALESCE((SELECT GROUP_CONCAT(t.event_type)
+		                    FROM wan_interface_action_triggers t
+		                   WHERE t.wan_interface_id = wia.wan_interface_id
+		                     AND t.action_id = wia.action_id), ''),
+		        wia.run_order
 		 FROM wan_interface_actions wia
 		 LEFT JOIN wan_interfaces wi ON wi.id = wia.wan_interface_id
 		 WHERE wia.action_id = ?
@@ -574,6 +720,7 @@ func (db *DB) SetWANInterfaceLinks(wanInterfaceID int64, links []WANInterfaceAct
 		return err
 	}
 	defer tx.Rollback()
+	// Trigger rows cascade away with their parent link.
 	if _, err := tx.Exec("DELETE FROM wan_interface_actions WHERE wan_interface_id = ?", wanInterfaceID); err != nil {
 		return fmt.Errorf("clearing WAN links: %w", err)
 	}
@@ -581,19 +728,22 @@ func (db *DB) SetWANInterfaceLinks(wanInterfaceID int64, links []WANInterfaceAct
 		if l.ActionID == 0 {
 			continue
 		}
-		trigger := l.TriggerOn
-		switch trigger {
-		case "ip_changed", "ip_unchanged_daily", "both":
-		default:
-			trigger = "ip_changed"
-		}
 		if _, err := tx.Exec(
-			`INSERT INTO wan_interface_actions (wan_interface_id, action_id, trigger_on, run_order, enabled)
-			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(wan_interface_id, action_id) DO UPDATE SET trigger_on = excluded.trigger_on, run_order = excluded.run_order, enabled = excluded.enabled`,
-			wanInterfaceID, l.ActionID, trigger, l.RunOrder, l.Enabled,
+			`INSERT INTO wan_interface_actions (wan_interface_id, action_id, run_order, enabled)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(wan_interface_id, action_id) DO UPDATE SET run_order = excluded.run_order, enabled = excluded.enabled`,
+			wanInterfaceID, l.ActionID, l.RunOrder, l.Enabled,
 		); err != nil {
 			return fmt.Errorf("linking action %d: %w", l.ActionID, err)
+		}
+		for _, ev := range NormalizeTriggerList(l.TriggerOn) {
+			if _, err := tx.Exec(
+				`INSERT OR IGNORE INTO wan_interface_action_triggers (wan_interface_id, action_id, event_type)
+				 VALUES (?, ?, ?)`,
+				wanInterfaceID, l.ActionID, ev,
+			); err != nil {
+				return fmt.Errorf("linking action %d trigger %s: %w", l.ActionID, ev, err)
+			}
 		}
 	}
 	return tx.Commit()
@@ -617,26 +767,34 @@ func (db *DB) SetActionTriggers(actionID int64, triggers []ActionTrigger) error 
 		if t.WANInterfaceID == 0 {
 			continue
 		}
-		trigger := t.TriggerOn
-		switch trigger {
-		case "ip_changed", "ip_unchanged_daily", "both":
-		default:
-			trigger = "ip_changed"
-		}
 		if _, err := tx.Exec(
-			`INSERT INTO wan_interface_actions (wan_interface_id, action_id, trigger_on, run_order, enabled)
-			 VALUES (?, ?, ?, ?, 1)
-			 ON CONFLICT(wan_interface_id, action_id) DO UPDATE SET trigger_on = excluded.trigger_on, run_order = excluded.run_order, enabled = 1`,
-			t.WANInterfaceID, actionID, trigger, t.RunOrder,
+			`INSERT INTO wan_interface_actions (wan_interface_id, action_id, run_order, enabled)
+			 VALUES (?, ?, ?, 1)
+			 ON CONFLICT(wan_interface_id, action_id) DO UPDATE SET run_order = excluded.run_order, enabled = 1`,
+			t.WANInterfaceID, actionID, t.RunOrder,
 		); err != nil {
 			return fmt.Errorf("inserting trigger for wan %d: %w", t.WANInterfaceID, err)
+		}
+		for _, ev := range NormalizeTriggerList(t.TriggerOn) {
+			if _, err := tx.Exec(
+				`INSERT OR IGNORE INTO wan_interface_action_triggers (wan_interface_id, action_id, event_type)
+				 VALUES (?, ?, ?)`,
+				t.WANInterfaceID, actionID, ev,
+			); err != nil {
+				return fmt.Errorf("inserting trigger for wan %d: %w", t.WANInterfaceID, err)
+			}
 		}
 	}
 	return tx.Commit()
 }
 
 func (db *DB) GetLinkedActions(wanInterfaceID int64, triggerOn string) ([]WANInterfaceAction, error) {
-	query := `SELECT wia.wan_interface_id, wia.action_id, wia.trigger_on, wia.run_order, wia.enabled,
+	query := `SELECT wia.wan_interface_id, wia.action_id,
+	                 COALESCE((SELECT GROUP_CONCAT(t.event_type)
+	                            FROM wan_interface_action_triggers t
+	                           WHERE t.wan_interface_id = wia.wan_interface_id
+	                             AND t.action_id = wia.action_id), ''),
+	                 wia.run_order, wia.enabled,
 	                 a.type, a.name, a.config
 	          FROM wan_interface_actions wia
 	          JOIN actions a ON a.id = wia.action_id
@@ -644,7 +802,10 @@ func (db *DB) GetLinkedActions(wanInterfaceID int64, triggerOn string) ([]WANInt
 	args := []interface{}{wanInterfaceID}
 
 	if triggerOn != "" {
-		query += " AND (wia.trigger_on = ? OR wia.trigger_on = 'both')"
+		query += ` AND EXISTS (SELECT 1 FROM wan_interface_action_triggers t
+		                       WHERE t.wan_interface_id = wia.wan_interface_id
+		                         AND t.action_id = wia.action_id
+		                         AND t.event_type = ?)`
 		args = append(args, triggerOn)
 	}
 	query += " ORDER BY wia.run_order, wia.action_id"
@@ -673,17 +834,58 @@ func (db *DB) GetLinkedActions(wanInterfaceID int64, triggerOn string) ([]WANInt
 
 func (db *DB) LogActionRun(run *ActionRun) error {
 	_, err := db.conn.Exec(
-		`INSERT INTO action_runs (wan_interface_id, action_id, event_type, old_ip, new_ip, status, needs_retry, error_msg)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO action_runs (wan_interface_id, action_id, event_type, old_ip, new_ip, status, needs_retry, error_msg, result)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.WANInterfaceID, run.ActionID, run.EventType,
 		nullStr(run.OldIP), nullStr(run.NewIP),
-		run.Status, run.NeedsRetry, nullStr(run.ErrorMsg),
+		run.Status, run.NeedsRetry, nullStr(run.ErrorMsg), nullStr(run.Result),
 	)
 	return err
 }
 
+// HasActionOfType reports whether a WAN interface has an enabled action of
+// the given type linked to it.
+func (db *DB) HasActionOfType(wanInterfaceID int64, actionType string) (bool, error) {
+	var n int
+	err := db.conn.QueryRow(
+		`SELECT COUNT(*) FROM wan_interface_actions wia
+		 JOIN actions a ON a.id = wia.action_id
+		 WHERE wia.wan_interface_id = ? AND a.type = ? AND wia.enabled = 1 AND a.enabled = 1`,
+		wanInterfaceID, actionType,
+	).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// GetLatestActionResult returns the structured result payload (JSON) of the
+// most recent successful run of the given action type on a WAN interface.
+// When currentIP is non-empty only runs recorded against that IP match, so a
+// measurement taken before an IP change is not presented as current.
+func (db *DB) GetLatestActionResult(wanInterfaceID int64, actionType, currentIP string) (string, error) {
+	var result sql.NullString
+	err := db.conn.QueryRow(
+		`SELECT ar.result FROM action_runs ar
+		 JOIN actions a ON a.id = ar.action_id
+		 WHERE ar.wan_interface_id = ? AND a.type = ?
+		   AND ar.status IN ('success', 'retry_success')
+		   AND ar.result IS NOT NULL AND ar.result != ''
+		   AND (? = '' OR ar.new_ip = ?)
+		 ORDER BY ar.executed_at DESC LIMIT 1`,
+		wanInterfaceID, actionType, currentIP, currentIP,
+	).Scan(&result)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return result.String, nil
+}
+
 func (db *DB) GetRecentRuns(wanInterfaceID int64, limit int) ([]ActionRun, error) {
-	query := `SELECT id, wan_interface_id, action_id, event_type, old_ip, new_ip, status, needs_retry, error_msg, executed_at
+	query := `SELECT id, wan_interface_id, action_id, event_type, old_ip, new_ip, status, needs_retry, error_msg, result, executed_at
 	          FROM action_runs`
 	args := []interface{}{}
 
@@ -703,14 +905,15 @@ func (db *DB) GetRecentRuns(wanInterfaceID int64, limit int) ([]ActionRun, error
 	var runs []ActionRun
 	for rows.Next() {
 		var r ActionRun
-		var oldIP, newIP, errMsg sql.NullString
+		var oldIP, newIP, errMsg, result sql.NullString
 		if err := rows.Scan(&r.ID, &r.WANInterfaceID, &r.ActionID, &r.EventType,
-			&oldIP, &newIP, &r.Status, &r.NeedsRetry, &errMsg, &r.ExecutedAt); err != nil {
+			&oldIP, &newIP, &r.Status, &r.NeedsRetry, &errMsg, &result, &r.ExecutedAt); err != nil {
 			return nil, err
 		}
 		r.OldIP = oldIP.String
 		r.NewIP = newIP.String
 		r.ErrorMsg = errMsg.String
+		r.Result = result.String
 		runs = append(runs, r)
 	}
 	return runs, rows.Err()
@@ -808,11 +1011,11 @@ func (db *DB) ClearRetryFlag(runID int64) error {
 // a single visual row when desired. Zero means "no parent".
 func (db *DB) LogRetryAttempt(run *ActionRun) error {
 	_, err := db.conn.Exec(
-		`INSERT INTO action_runs (wan_interface_id, action_id, event_type, old_ip, new_ip, status, needs_retry, error_msg)
-		 VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+		`INSERT INTO action_runs (wan_interface_id, action_id, event_type, old_ip, new_ip, status, needs_retry, error_msg, result)
+		 VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
 		run.WANInterfaceID, run.ActionID, run.EventType,
 		nullStr(run.OldIP), nullStr(run.NewIP),
-		run.Status, nullStr(run.ErrorMsg),
+		run.Status, nullStr(run.ErrorMsg), nullStr(run.Result),
 	)
 	return err
 }
@@ -1011,7 +1214,7 @@ func (db *DB) GetRecentRunsJoined(filter HistoryFilter) ([]ActionRunJoined, int,
 
 	query := fmt.Sprintf(`
 		SELECT ar.id, ar.wan_interface_id, ar.action_id, ar.event_type, ar.old_ip, ar.new_ip,
-		       ar.status, ar.needs_retry, ar.error_msg, ar.executed_at,
+		       ar.status, ar.needs_retry, ar.error_msg, ar.result, ar.executed_at,
 		       COALESCE(wi.name, '?') AS wan_interface_name,
 		       COALESCE(a.name, '?') AS action_name
 		FROM action_runs ar
@@ -1031,15 +1234,16 @@ func (db *DB) GetRecentRunsJoined(filter HistoryFilter) ([]ActionRunJoined, int,
 	var runs []ActionRunJoined
 	for rows.Next() {
 		var r ActionRunJoined
-		var oldIP, newIP, errMsg sql.NullString
+		var oldIP, newIP, errMsg, result sql.NullString
 		if err := rows.Scan(&r.ID, &r.WANInterfaceID, &r.ActionID, &r.EventType,
-			&oldIP, &newIP, &r.Status, &r.NeedsRetry, &errMsg, &r.ExecutedAt,
+			&oldIP, &newIP, &r.Status, &r.NeedsRetry, &errMsg, &result, &r.ExecutedAt,
 			&r.WANInterfaceName, &r.ActionName); err != nil {
 			return nil, 0, fmt.Errorf("scanning run: %w", err)
 		}
 		r.OldIP = oldIP.String
 		r.NewIP = newIP.String
 		r.ErrorMsg = errMsg.String
+		r.Result = result.String
 		runs = append(runs, r)
 	}
 	return runs, total, rows.Err()
@@ -1058,7 +1262,12 @@ type HistoryEntry struct {
 	NewIP            string
 	Status           string
 	ErrorMsg         string
-	ExecutedAt       time.Time
+	// Result is the raw structured result payload of the run (JSON), empty
+	// for checks and for actions that return no measurement.
+	Result string
+	// ResultDisplay is the human-readable rendering of Result.
+	ResultDisplay string
+	ExecutedAt    time.Time
 }
 
 // GetMergedHistory returns the chronologically merged union of check rows
@@ -1121,7 +1330,7 @@ func (db *DB) GetMergedHistory(filter HistoryFilter) ([]HistoryEntry, int, error
 
 	query := fmt.Sprintf(`
 		SELECT kind, id, wan_interface_id, wan_interface_name, event, action_name,
-		       old_ip, new_ip, status, error_msg, executed_at
+		       old_ip, new_ip, status, error_msg, result, executed_at
 		FROM (
 		  SELECT 'check' AS kind, wc.id AS id, wc.wan_interface_id,
 		         COALESCE(wi.name, '?') AS wan_interface_name,
@@ -1131,6 +1340,7 @@ func (db *DB) GetMergedHistory(filter HistoryFilter) ([]HistoryEntry, int, error
 		         wc.observed_ip AS new_ip,
 		         wc.status AS status,
 		         wc.error_msg AS error_msg,
+		         '' AS result,
 		         wc.executed_at AS executed_at
 		  FROM wan_interface_checks wc
 		  LEFT JOIN wan_interfaces wi ON wi.id = wc.wan_interface_id
@@ -1143,6 +1353,7 @@ func (db *DB) GetMergedHistory(filter HistoryFilter) ([]HistoryEntry, int, error
 		         ar.old_ip, ar.new_ip,
 		         ar.status,
 		         ar.error_msg,
+		         COALESCE(ar.result, ''),
 		         ar.executed_at
 		  FROM action_runs ar
 		  LEFT JOIN wan_interfaces wi ON wi.id = ar.wan_interface_id
@@ -1162,14 +1373,16 @@ func (db *DB) GetMergedHistory(filter HistoryFilter) ([]HistoryEntry, int, error
 	var entries []HistoryEntry
 	for rows.Next() {
 		var e HistoryEntry
-		var oldIP, newIP, errMsg sql.NullString
+		var oldIP, newIP, errMsg, result sql.NullString
 		if err := rows.Scan(&e.Kind, &e.ID, &e.WANInterfaceID, &e.WANInterfaceName,
-			&e.Event, &e.ActionName, &oldIP, &newIP, &e.Status, &errMsg, &e.ExecutedAt); err != nil {
+			&e.Event, &e.ActionName, &oldIP, &newIP, &e.Status, &errMsg, &result, &e.ExecutedAt); err != nil {
 			return nil, 0, fmt.Errorf("scanning history: %w", err)
 		}
 		e.OldIP = oldIP.String
 		e.NewIP = newIP.String
 		e.ErrorMsg = errMsg.String
+		e.Result = result.String
+		e.ResultDisplay = formatActionResult(result.String)
 		entries = append(entries, e)
 	}
 	return entries, total, rows.Err()
@@ -1201,6 +1414,9 @@ type LinkedWANInterface struct {
 	WANInterfaceID int64
 	Name           string
 	LastObservedIP string
+	// Egress is the WAN interface's routing configuration, so an action
+	// that measures or fetches through that path can use it.
+	Egress EgressConfig
 }
 
 // GetActionLinkedWANInterfacesWithState returns the enabled WAN interfaces
@@ -1208,7 +1424,7 @@ type LinkedWANInterface struct {
 // Actions-list Execute button to fan out against current live state.
 func (db *DB) GetActionLinkedWANInterfacesWithState(actionID int64) ([]LinkedWANInterface, error) {
 	rows, err := db.conn.Query(
-		`SELECT wi.id, wi.name, COALESCE(s.last_observed_ip, '')
+		`SELECT wi.id, wi.name, COALESCE(s.last_observed_ip, ''), wi.config
 		 FROM wan_interface_actions wia
 		 JOIN wan_interfaces wi ON wi.id = wia.wan_interface_id
 		 LEFT JOIN wan_interface_state s ON s.wan_interface_id = wi.id
@@ -1224,8 +1440,14 @@ func (db *DB) GetActionLinkedWANInterfacesWithState(actionID int64) ([]LinkedWAN
 	var out []LinkedWANInterface
 	for rows.Next() {
 		var w LinkedWANInterface
-		if err := rows.Scan(&w.WANInterfaceID, &w.Name, &w.LastObservedIP); err != nil {
+		var configJSON string
+		if err := rows.Scan(&w.WANInterfaceID, &w.Name, &w.LastObservedIP, &configJSON); err != nil {
 			return nil, err
+		}
+		var cfg WANInterfaceConfig
+		if err := json.Unmarshal([]byte(configJSON), &cfg); err == nil {
+			cfg.MigrateEgress()
+			w.Egress = cfg.Egress
 		}
 		out = append(out, w)
 	}

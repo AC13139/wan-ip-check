@@ -60,6 +60,31 @@ func loadTemplates() (*Templates, error) {
 	funcs := template.FuncMap{
 		"version": func() string { return Version },
 		"commit":  func() string { return Commit },
+		// cfgval reads a config value as a string, tolerating a missing
+		// key or a non-string value.
+		"cfgval": func(m map[string]interface{}, key string) string {
+			if m == nil {
+				return ""
+			}
+			v, ok := m[key]
+			if !ok || v == nil {
+				return ""
+			}
+			if s, ok := v.(string); ok {
+				return s
+			}
+			return fmt.Sprintf("%v", v)
+		},
+		// hastrig reports whether a comma-separated trigger list contains
+		// the given event type.
+		"hastrig": func(triggerCSV, event string) bool {
+			for _, e := range strings.Split(triggerCSV, ",") {
+				if strings.TrimSpace(e) == event {
+					return true
+				}
+			}
+			return false
+		},
 	}
 	pages := []string{"wan_interfaces", "wan_interface_form", "actions", "action_form", "history", "settings"}
 	for _, page := range pages {
@@ -206,6 +231,22 @@ type WANInterfaceDisplay struct {
 	StaleAge         string // human-readable age for the badge tooltip
 	ActionCount      int
 	AbandonedCount   int    // #36: number of action_runs abandoned after max retries
+
+	// SpeedTest holds the latest measurement taken against the WAN's
+	// current IP. It is nil when no measurement is current.
+	SpeedTest *SpeedTestCardData
+	// HasSpeedTestAction is true when a SpeedTest action is linked to this
+	// WAN interface, so the card can explain a missing measurement.
+	HasSpeedTestAction bool
+}
+
+// SpeedTestCardData is the measurement shown on a WAN interface card.
+type SpeedTestCardData struct {
+	PingMs       float64
+	DownloadMbps float64
+	UploadMbps   float64
+	MeasuredAt   time.Time
+	Age          string
 }
 
 func (s *Server) buildWANInterfaceDisplay(wi WANInterface) WANInterfaceDisplay {
@@ -237,6 +278,29 @@ func (s *Server) buildWANInterfaceDisplay(wi WANInterface) WANInterfaceDisplay {
 	wd.ActionCount = count
 	wd.AbandonedCount, _ = s.app.db.CountAbandonedRuns(wi.ID)
 	wd.IPAdvisory = IPAdvisory(wd.IP)
+
+	// Latest SpeedTest measurement. It is only shown when it was taken
+	// against the WAN's current IP — a measurement from before an IP change
+	// describes a path that is no longer in use.
+	wd.HasSpeedTestAction, _ = s.app.db.HasActionOfType(wi.ID, SpeedTestType)
+	if wd.IP != "" {
+		if raw, err := s.app.db.GetLatestActionResult(wi.ID, SpeedTestType, wd.IP); err == nil && raw != "" {
+			var sr SpeedTestResult
+			if json.Unmarshal([]byte(raw), &sr) == nil {
+				measured, _ := time.Parse(time.RFC3339, sr.MeasuredAt)
+				card := &SpeedTestCardData{
+					PingMs:       sr.PingMs,
+					DownloadMbps: sr.DownloadMbps,
+					UploadMbps:   sr.UploadMbps,
+					MeasuredAt:   measured,
+				}
+				if !measured.IsZero() {
+					card.Age = relativeTime(measured)
+				}
+				wd.SpeedTest = card
+			}
+		}
+	}
 
 	// Staleness (#15): flagged when the WAN is enabled, the user has opted
 	// in by setting stale_after_seconds > 0, and the last successful check
@@ -520,7 +584,11 @@ func (s *Server) renderAllActionSchemas(selected string) template.HTML {
 		if rendered := s.renderCustomActionForm(executor, nil); rendered != "" {
 			sub.WriteString(rendered)
 		} else if genericTmpl != nil {
-			_ = genericTmpl.Execute(&sub, executor.ConfigSchema())
+			// A template error would silently truncate the panel, so it is
+			// logged instead of ignored.
+			if err := genericTmpl.Execute(&sub, executor.ConfigSchema()); err != nil {
+				s.logger.Error("rendering config schema panel", "action_type", t, "error", err)
+			}
 		}
 		fmt.Fprintf(&buf, `<div data-action-type=%q style=%q>%s</div>`,
 			t, style, sub.String())
@@ -779,19 +847,43 @@ func (s *Server) handleUIExecuteAction(w http.ResponseWriter, r *http.Request) {
 			results = append(results, result{Name: link.Name, OK: false, Detail: "no IP yet"})
 			s.app.db.LogActionRun(&ActionRun{
 				WANInterfaceID: link.WANInterfaceID, ActionID: id,
-				EventType: "ip_changed", Status: "failed",
+				EventType: EventIPChanged, Status: "failed",
 				NeedsRetry: false, ErrorMsg: "manual execute skipped: no observed IP",
 			})
 			continue
 		}
-		execErr := s.safeExecute(r.Context(), executor, IPEvent{
+		event := IPEvent{
 			WANInterfaceID:   link.WANInterfaceID,
 			WANInterfaceName: link.Name,
-			EventType:        "ip_changed",
+			EventType:        EventIPChanged,
 			OldIP:            link.LastObservedIP,
 			NewIP:            link.LastObservedIP,
 			Timestamp:        time.Now().UTC().Format(time.RFC3339),
-		}, decrypted, 15*time.Second)
+			Egress:           link.Egress,
+			Manual:           true,
+		}
+
+		// Long-running action types are dispatched in the background: the
+		// HTTP response must not wait for the measurement to finish, and
+		// the run is recorded when it does.
+		if async, ok := executor.(AsyncActionExecutor); ok {
+			async.ExecuteAsync(context.WithoutCancel(r.Context()), event, decrypted, func(status, message, result string) {
+				errMsg := message
+				if status == "success" {
+					errMsg = ""
+				}
+				s.app.db.LogActionRun(&ActionRun{
+					WANInterfaceID: link.WANInterfaceID, ActionID: id,
+					EventType: EventIPChanged, OldIP: link.LastObservedIP, NewIP: link.LastObservedIP,
+					Status: status, NeedsRetry: false, ErrorMsg: errMsg,
+					Result: result,
+				})
+			})
+			results = append(results, result{Name: link.Name, OK: true, Detail: "started"})
+			continue
+		}
+
+		execResult, execErr := s.safeExecute(r.Context(), executor, event, decrypted, actionExecTimeout(action.Type))
 		status := "success"
 		errMsg := ""
 		if execErr != nil {
@@ -800,10 +892,11 @@ func (s *Server) handleUIExecuteAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.app.db.LogActionRun(&ActionRun{
 			WANInterfaceID: link.WANInterfaceID, ActionID: id,
-			EventType: "ip_changed", OldIP: link.LastObservedIP, NewIP: link.LastObservedIP,
+			EventType: EventIPChanged, OldIP: link.LastObservedIP, NewIP: link.LastObservedIP,
 			// NeedsRetry is always false for manual execute — the retry
 			// queue is for automated scheduled runs only.
 			Status: status, NeedsRetry: false, ErrorMsg: errMsg,
+			Result: string(execResult),
 		})
 		results = append(results, result{
 			Name: link.Name, OK: execErr == nil,
@@ -842,6 +935,14 @@ func (s *Server) handleUITestAction(w http.ResponseWriter, r *http.Request) {
 	executor, err := s.app.registry.Get(actionType)
 	if err != nil {
 		fmt.Fprintf(w, `<span class="badge badge-error">unknown type</span>`)
+		return
+	}
+
+	// A speedtest measures a WAN interface's egress path, so there is
+	// nothing meaningful to test without one. The Actions page "Execute"
+	// button runs it against every linked WAN interface instead.
+	if actionType == SpeedTestType {
+		fmt.Fprintf(w, `<span class="badge badge-muted">SpeedTest measures a WAN interface — link it and use Execute</span>`)
 		return
 	}
 
@@ -903,12 +1004,12 @@ func (s *Server) handleUITestAction(w http.ResponseWriter, r *http.Request) {
 
 	event := IPEvent{
 		WANInterfaceName: "Test",
-		EventType:        "ip_changed",
+		EventType:        EventIPChanged,
 		OldIP:            "198.51.100.1",
 		NewIP:            "203.0.113.42",
 		Timestamp:        time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := s.safeExecute(r.Context(), executor, event, decrypted, 15*time.Second); err != nil {
+	if _, err := s.safeExecute(r.Context(), executor, event, decrypted, 15*time.Second); err != nil {
 		fmt.Fprintf(w, `<span class="badge badge-error">✗ %s</span>`,
 			template.HTMLEscapeString(err.Error()))
 		return
@@ -919,9 +1020,10 @@ func (s *Server) handleUITestAction(w http.ResponseWriter, r *http.Request) {
 // safeExecute wraps executor.Execute with a timeout context and panic
 // containment so a buggy executor cannot take down the request goroutine.
 func (s *Server) safeExecute(ctx context.Context, executor ActionExecutor,
-	event IPEvent, config json.RawMessage, timeout time.Duration) (err error) {
+	event IPEvent, config json.RawMessage, timeout time.Duration) (result json.RawMessage, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
+			result = nil
 			err = fmt.Errorf("executor panic: %v", rec)
 			s.logger.Error("executor panic",
 				"action_type", event.EventType, "panic", rec)
@@ -929,7 +1031,22 @@ func (s *Server) safeExecute(ctx context.Context, executor ActionExecutor,
 	}()
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return executor.Execute(runCtx, event, config)
+	// Action types that produce a measurement return their payload so it
+	// can be stored on the run row.
+	if rex, ok := executor.(ResultActionExecutor); ok {
+		return rex.ExecuteWithResult(runCtx, event, config)
+	}
+	return nil, executor.Execute(runCtx, event, config)
+}
+
+// actionExecTimeout returns the execution timeout for an action type. Most
+// actions talk to an API and finish quickly; a speedtest moves a controlled
+// amount of data and needs a longer budget.
+func actionExecTimeout(actionType string) time.Duration {
+	if actionType == SpeedTestType {
+		return 5 * time.Minute
+	}
+	return 15 * time.Second
 }
 
 func (s *Server) handleUIDeleteWANInterface(w http.ResponseWriter, r *http.Request) {
@@ -1212,9 +1329,9 @@ func (s *Server) handleUIUpdateWANInterface(w http.ResponseWriter, r *http.Reque
 		if err != nil || aid == 0 {
 			continue
 		}
-		triggerOn := r.FormValue(fmt.Sprintf("trigger_%d", aid))
+		triggerOn := strings.Join(r.Form[fmt.Sprintf("trigger_%d", aid)], ",")
 		if triggerOn == "" {
-			triggerOn = "ip_changed"
+			triggerOn = EventIPChanged
 		}
 		links = append(links, WANInterfaceAction{
 			WANInterfaceID: id,

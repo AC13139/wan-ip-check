@@ -96,6 +96,7 @@ func main() {
 	registry.Register(&CFGatewayExecutor{client: directClient})
 	registry.Register(&DiscordExecutor{client: proxyClient})
 	registry.Register(&WebhookExecutor{client: directClient})
+	registry.Register(NewSpeedTestExecutor(directClient))
 
 	app := &App{
 		boot:         boot,

@@ -52,6 +52,7 @@
         <th>New IP</th>
         <th>Action</th>
         <th>Status</th>
+        <th>Result</th>
         <th>Error</th>
       </tr>
     </thead>
@@ -102,10 +103,11 @@
     {{else if eq .Status "abandoned"}}<span class="badge badge-warning">abandoned</span>
     {{else}}<span class="badge badge-muted">{{.Status}}</span>{{end}}
   </td>
+  <td class="text-sm mono-sm">{{if .ResultDisplay}}{{.ResultDisplay}}{{end}}</td>
   <td class="text-sm text-error">{{if .ErrorMsg}}{{.ErrorMsg}}{{end}}</td>
 </tr>
 {{end}}
 {{if not .Entries}}
-<tr><td colspan="9" class="text-muted" style="text-align:center;padding:24px">No events yet.</td></tr>
+<tr><td colspan="10" class="text-muted" style="text-align:center;padding:24px">No events yet.</td></tr>
 {{end}}
 {{end}}
