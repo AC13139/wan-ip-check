@@ -143,6 +143,7 @@ func (s *Server) registerUIRoutes(mux *http.ServeMux) {
 	// HTMX partials — data loading
 	mux.HandleFunc("GET /ui/egress-fields", s.handleUIEgressFields)
 	mux.HandleFunc("GET /ui/action-schema", s.handleUIActionSchema)
+	mux.HandleFunc("GET /ui/speedtest-servers", s.handleUISpeedTestServers)
 	mux.HandleFunc("GET /ui/history-table", s.handleUIHistoryTable)
 	mux.HandleFunc("GET /ui/network-diagnostics", s.handleUINetworkDiagnostics)
 	mux.HandleFunc("POST /ui/test-route", s.handleUITestRoute)

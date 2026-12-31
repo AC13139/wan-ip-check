@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -89,10 +90,10 @@ func TestSpeedTestValidateConfig(t *testing.T) {
 	}{
 		{name: "cloudflare without server url", config: `{"provider":"Cloudflare"}`},
 		{name: "librespeed with server url", config: `{"provider":"LibreSpeed","server_url":"https://speed.example.net"}`},
+		{name: "librespeed without a server", config: `{"provider":"LibreSpeed"}`},
 		{name: "ookla", config: `{"provider":"Ookla"}`},
 		{name: "numeric guard values as numbers", config: `{"provider":"cloudflare","min_interval_seconds":300,"max_bytes":1000}`},
 		{name: "unknown provider", config: `{"provider":"Fast"}`, wantErr: "provider must be one of"},
-		{name: "librespeed without server url", config: `{"provider":"LibreSpeed"}`, wantErr: "server_url is required"},
 		{name: "server url with bad scheme", config: `{"provider":"cloudflare","server_url":"ftp://speed.example.net"}`, wantErr: "http:// or https://"},
 		{name: "server url with credentials", config: `{"provider":"cloudflare","server_url":"https://user@localhost"}`, wantErr: "must not contain credentials"},
 		{name: "negative guard value", config: `{"provider":"cloudflare","min_interval_seconds":-5}`, wantErr: "must not be negative"},
@@ -297,5 +298,205 @@ func TestFormatActionResult(t *testing.T) {
 	}
 	if formatActionResult("not json") != "not json" {
 		t.Error("an unknown payload should be shown verbatim")
+	}
+}
+
+// seedServers puts a server list into the executor's cache so the tests do
+// not depend on the network.
+func seedServers(t *testing.T, exec *SpeedTestExecutor, provider string, servers []SpeedTestServer) {
+	t.Helper()
+	exec.servers.mu.Lock()
+	defer exec.servers.mu.Unlock()
+	exec.servers.servers[provider] = servers
+	exec.servers.fetchedAt[provider] = time.Now()
+}
+
+// TestSpeedTestResolveTarget covers the server pickers: a server id is
+// resolved against the provider's list, a server URL keeps the listed
+// server's endpoint paths, and an explicit URL is used as given.
+func TestSpeedTestResolveTarget(t *testing.T) {
+	listed := []SpeedTestServer{
+		{ID: "94", Name: "Amsterdam (Sharktech)", URL: "https://amsspeed.sharktech.net",
+			DownloadPath: "backend/garbage.php", UploadPath: "backend/empty.php", PingPath: "backend/empty.php"},
+		{ID: "95", Name: "Frankfurt (Example)", URL: "https://speed.example.net/backend",
+			DownloadPath: "garbage.php", UploadPath: "empty.php", PingPath: "empty.php"},
+	}
+
+	tests := []struct {
+		name         string
+		provider     string
+		serverID     string
+		serverURL    string
+		wantURL      string
+		wantPaths    bool
+		wantServerID string
+	}{
+		{name: "server id resolves to url and paths", provider: "librespeed", serverID: "94",
+			wantURL: "https://amsspeed.sharktech.net", wantPaths: true, wantServerID: "94"},
+		{name: "listed server url keeps its paths", provider: "librespeed",
+			serverURL: "https://amsspeed.sharktech.net", wantURL: "https://amsspeed.sharktech.net", wantPaths: true},
+		{name: "custom url is used as given", provider: "librespeed",
+			serverURL: "https://my.server.example/backend", wantURL: "https://my.server.example/backend"},
+		{name: "nothing selected on cloudflare", provider: "cloudflare"},
+	}
+
+	exec := NewSpeedTestExecutor(http.DefaultClient)
+	seedServers(t, exec, "librespeed", listed)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := speedTestConfig{Provider: tc.provider, ServerID: tc.serverID, ServerURL: tc.serverURL}
+			target, err := exec.resolveTarget(context.Background(), cfg, EgressConfig{})
+			if err != nil {
+				t.Fatalf("resolveTarget failed: %v", err)
+			}
+			if target.URL != tc.wantURL {
+				t.Errorf("url = %q, want %q", target.URL, tc.wantURL)
+			}
+			if target.ServerID != tc.wantServerID {
+				t.Errorf("server id = %q, want %q", target.ServerID, tc.wantServerID)
+			}
+			if tc.wantPaths && target.DownloadPath == "" {
+				t.Error("expected the listed server's endpoint paths to be carried over")
+			}
+			if !tc.wantPaths && tc.serverURL != "" && target.DownloadPath != "" {
+				t.Error("a custom URL should not inherit endpoint paths")
+			}
+		})
+	}
+}
+
+// TestSpeedTestResolveTargetAutomatic checks that LibreSpeed without an
+// explicit server picks one from the list. The list points at a closed port
+// so the latency probe fails fast and the first server is used.
+func TestSpeedTestResolveTargetAutomatic(t *testing.T) {
+	exec := NewSpeedTestExecutor(http.DefaultClient)
+	seedServers(t, exec, "librespeed", []SpeedTestServer{
+		{ID: "94", Name: "Amsterdam (Sharktech)", URL: "http://127.0.0.1:1",
+			DownloadPath: "backend/garbage.php", UploadPath: "backend/empty.php", PingPath: "backend/empty.php"},
+	})
+
+	target, err := exec.resolveTarget(context.Background(), speedTestConfig{Provider: "librespeed"}, EgressConfig{})
+	if err != nil {
+		t.Fatalf("resolveTarget failed: %v", err)
+	}
+	if target.ServerID != "94" {
+		t.Errorf("server id = %q, want 94", target.ServerID)
+	}
+	if target.URL != "http://127.0.0.1:1" {
+		t.Errorf("url = %q, want http://127.0.0.1:1", target.URL)
+	}
+	if target.DownloadPath != "backend/garbage.php" {
+		t.Errorf("download path = %q, want backend/garbage.php", target.DownloadPath)
+	}
+}
+
+// TestSpeedTestResolveTargetUnknownID checks that an unknown LibreSpeed
+// server id is reported instead of silently measuring a different server.
+func TestSpeedTestResolveTargetUnknownID(t *testing.T) {
+	exec := NewSpeedTestExecutor(http.DefaultClient)
+	seedServers(t, exec, "librespeed", []SpeedTestServer{{ID: "94", URL: "https://amsspeed.sharktech.net"}})
+
+	_, err := exec.resolveTarget(context.Background(), speedTestConfig{
+		Provider: "librespeed", ServerID: "does-not-exist",
+	}, EgressConfig{})
+	if err == nil {
+		t.Fatal("expected an error for an unknown server id")
+	}
+	if !strings.Contains(err.Error(), "not in the librespeed server list") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// TestSpeedTestParseForm checks that the custom URL field is merged into
+// the server URL, and that the picker wins over it.
+func TestSpeedTestParseForm(t *testing.T) {
+	exec := NewSpeedTestExecutor(http.DefaultClient)
+
+	tests := []struct {
+		name       string
+		values     url.Values
+		wantURL    string
+		wantServer string
+	}{
+		{
+			name: "custom url is used when the picker is empty",
+			values: url.Values{
+				"config_provider":          {"librespeed"},
+				"config_server_url":        {""},
+				"config_server_url_custom": {"https://my.server.example/backend"},
+			},
+			wantURL: "https://my.server.example/backend",
+		},
+		{
+			name: "the picker wins over the custom url",
+			values: url.Values{
+				"config_provider":          {"librespeed"},
+				"config_server_url":        {"https://speed.example.net/backend"},
+				"config_server_url_custom": {"https://my.server.example/backend"},
+			},
+			wantURL: "https://speed.example.net/backend",
+		},
+		{
+			name: "server id is kept",
+			values: url.Values{
+				"config_provider":   {"librespeed"},
+				"config_server_id":  {"94"},
+				"config_server_url": {""},
+			},
+			wantServer: "94",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := exec.ParseForm(tc.values)
+			if err != nil {
+				t.Fatalf("ParseForm failed: %v", err)
+			}
+			var cfg speedTestConfig
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatalf("parsing config: %v", err)
+			}
+			if cfg.ServerURL != tc.wantURL {
+				t.Errorf("server url = %q, want %q", cfg.ServerURL, tc.wantURL)
+			}
+			if cfg.ServerID != tc.wantServer {
+				t.Errorf("server id = %q, want %q", cfg.ServerID, tc.wantServer)
+			}
+		})
+	}
+}
+
+// TestSpeedTestServerLabel checks the picker labels.
+func TestSpeedTestServerLabel(t *testing.T) {
+	tests := []struct {
+		name   string
+		server SpeedTestServer
+		want   string
+	}{
+		{
+			name:   "sponsor and location",
+			server: SpeedTestServer{ID: "1", Name: "Los Angeles, CA", Country: "United States", Sponsor: "Docomo Pacific"},
+			want:   "Docomo Pacific — Los Angeles, CA, United States",
+		},
+		{
+			name:   "sponsor already in the name",
+			server: SpeedTestServer{ID: "1", Name: "Amsterdam, Netherlands (Sharktech)", Sponsor: "Sharktech"},
+			want:   "Amsterdam, Netherlands (Sharktech)",
+		},
+		{
+			name:   "name only",
+			server: SpeedTestServer{ID: "1", Name: "Frankfurt"},
+			want:   "Frankfurt",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.server.Label(); got != tc.want {
+				t.Errorf("Label() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

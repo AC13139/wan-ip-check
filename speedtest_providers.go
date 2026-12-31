@@ -24,11 +24,27 @@ type speedTestMeasurement struct {
 	UploadSecs    float64
 }
 
+// speedTestTarget is the resolved test server a measurement runs against.
+// An empty field means the provider picks the server itself.
+type speedTestTarget struct {
+	// ServerID is the provider's server id.
+	ServerID string
+	// URL is the base URL of the test server.
+	URL string
+	// Host is the Ookla host:port of the test server.
+	Host string
+	// DownloadPath, UploadPath and PingPath are the LibreSpeed endpoint
+	// paths, which differ per server.
+	DownloadPath string
+	UploadPath   string
+	PingPath     string
+}
+
 // speedTestProvider runs a measurement through an HTTP client that is
 // already bound to the WAN interface's egress path.
 type speedTestProvider interface {
 	// Measure runs the test and returns the raw measurements.
-	Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig) (speedTestMeasurement, error)
+	Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig, target speedTestTarget) (speedTestMeasurement, error)
 }
 
 // speedTestProviderFor returns the provider implementation for a provider id.
@@ -188,6 +204,16 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// firstNonEmpty returns the first non-empty string of its arguments.
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 // --- Cloudflare ---
 
 // cloudflareProvider measures against Cloudflare's public speed-test
@@ -202,8 +228,8 @@ const cloudflareDefaultBase = "https://speed.cloudflare.com"
 // the transfer is split into chunks well below that limit.
 const cloudflareChunkBytes = 25 * 1024 * 1024
 
-func (p *cloudflareProvider) Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig) (speedTestMeasurement, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+func (p *cloudflareProvider) Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig, target speedTestTarget) (speedTestMeasurement, error) {
+	base := strings.TrimRight(strings.TrimSpace(target.URL), "/")
 	if base == "" {
 		base = cloudflareDefaultBase
 	}
@@ -243,23 +269,29 @@ type libreSpeedProvider struct{}
 // librespeed-cli splits its download into chunks of this size too.
 const libreChunkBytes = 10 * 1024 * 1024
 
-func (p *libreSpeedProvider) Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig) (speedTestMeasurement, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+func (p *libreSpeedProvider) Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig, target speedTestTarget) (speedTestMeasurement, error) {
+	base := strings.TrimRight(strings.TrimSpace(target.URL), "/")
 	if base == "" {
-		return speedTestMeasurement{}, fmt.Errorf("server_url is required for the LibreSpeed provider")
+		return speedTestMeasurement{}, fmt.Errorf("no LibreSpeed server selected and the server list is unavailable")
 	}
 
-	ping, err := measurePing(ctx, client, base+"/empty.php", speedTestPingSamples)
+	// The endpoint paths differ per server; the defaults match a plain
+	// LibreSpeed instance.
+	pingPath := firstNonEmpty(target.PingPath, "empty.php")
+	downloadPath := firstNonEmpty(target.DownloadPath, "garbage.php")
+	uploadPath := firstNonEmpty(target.UploadPath, "empty.php")
+
+	ping, err := measurePing(ctx, client, base+"/"+pingPath, speedTestPingSamples)
 	if err != nil {
 		return speedTestMeasurement{}, fmt.Errorf("ping failed: %w", err)
 	}
 	downBytes, downSecs, err := downloadChunked(ctx, client, func(chunk int64) string {
-		return fmt.Sprintf("%s/garbage.php?bytes=%d&ckSize=4&r=%d", base, chunk, rand.Int63())
+		return fmt.Sprintf("%s/%s?bytes=%d&ckSize=4&r=%d", base, downloadPath, chunk, rand.Int63())
 	}, cfg.maxBytes(), libreChunkBytes)
 	if err != nil {
 		return speedTestMeasurement{}, fmt.Errorf("download failed: %w", err)
 	}
-	upBytes, upSecs, err := uploadStream(ctx, client, base+"/empty.php", cfg.maxBytes())
+	upBytes, upSecs, err := uploadStream(ctx, client, base+"/"+uploadPath, cfg.maxBytes())
 	if err != nil {
 		return speedTestMeasurement{}, fmt.Errorf("upload failed: %w", err)
 	}
@@ -303,7 +335,7 @@ type ooklaResult struct {
 	Error string `json:"error"`
 }
 
-func (p *ooklaProvider) Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig) (speedTestMeasurement, error) {
+func (p *ooklaProvider) Measure(ctx context.Context, client *http.Client, cfg speedTestConfig, egress EgressConfig, target speedTestTarget) (speedTestMeasurement, error) {
 	// The CLI opens its own sockets, so it cannot carry the fwmark this
 	// app uses for policy-based routing. A gateway-mode (PBR) WAN can
 	// therefore not be measured this way — refuse rather than report a
@@ -320,8 +352,11 @@ func (p *ooklaProvider) Measure(ctx context.Context, client *http.Client, cfg sp
 	}
 
 	args := []string{"--accept-license", "--accept-gdpr", "--format=json"}
-	if cfg.ServerID != "" {
-		args = append(args, "--server-id="+cfg.ServerID)
+	if target.ServerID != "" {
+		args = append(args, "--server-id="+target.ServerID)
+	}
+	if target.Host != "" {
+		args = append(args, "--host="+target.Host)
 	}
 	args = append(args, ooklaBindArgs(egress)...)
 

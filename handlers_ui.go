@@ -112,6 +112,7 @@ func loadTemplates() (*Templates, error) {
 		"network-diagnostics":    "templates/partials/network_diagnostics.html",
 		"test-route-result":      "templates/partials/test_route_result.html",
 		"cloudflare-dns-fields":  "templates/partials/cloudflare_dns_fields.html",
+		"speedtest-fields":       "templates/partials/speedtest_fields.html",
 	}
 	for name, path := range partialFiles {
 		content, err := fs.ReadFile(templateFS, path)
@@ -1047,6 +1048,43 @@ func actionExecTimeout(actionType string) time.Duration {
 		return 5 * time.Minute
 	}
 	return 15 * time.Second
+}
+
+// handleUISpeedTestServers renders the server pickers of the SpeedTest form
+// for the given provider. The pickers depend on the provider, so the form
+// swaps them in when the provider changes.
+func (s *Server) handleUISpeedTestServers(w http.ResponseWriter, r *http.Request) {
+	executor, err := s.app.registry.Get(SpeedTestType)
+	if err != nil {
+		http.Error(w, "unknown action type", http.StatusBadRequest)
+		return
+	}
+	ste, ok := executor.(*SpeedTestExecutor)
+	if !ok {
+		http.Error(w, "unknown action type", http.StatusBadRequest)
+		return
+	}
+	tmpl := s.templates.partials["speedtest-fields"]
+	if tmpl == nil {
+		http.Error(w, "template not found", http.StatusInternalServerError)
+		return
+	}
+
+	provider := speedTestFormProvider(r.URL.Query().Get("config_provider"))
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	values := ste.formValues(ctx, provider,
+		r.URL.Query().Get("config_server_id"),
+		r.URL.Query().Get("config_server_url"))
+
+	var buf strings.Builder
+	if err := tmpl.ExecuteTemplate(&buf, "speedtest-server-fields", values); err != nil {
+		s.logger.Error("rendering speedtest server fields", "error", err)
+		http.Error(w, "failed to render server list", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(buf.String()))
 }
 
 func (s *Server) handleUIDeleteWANInterface(w http.ResponseWriter, r *http.Request) {
