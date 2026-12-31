@@ -70,10 +70,12 @@ func (e *DiscordExecutor) Execute(ctx context.Context, event IPEvent, raw json.R
 
 	var payload discordPayload
 	switch event.EventType {
-	case "ip_changed":
+	case EventIPChanged:
 		payload = buildChangePayload(event)
-	case "ip_unchanged_daily":
+	case EventIPUnchangedDaily:
 		payload = buildSummaryPayload(event)
+	case EventIPCheckSuccess:
+		payload = buildCheckSuccessPayload(event)
 	default:
 		return fmt.Errorf("unsupported event type: %s", event.EventType)
 	}
@@ -149,6 +151,25 @@ func buildChangePayload(event IPEvent) discordPayload {
 			Fields:      fields,
 			Timestamp:   time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
 			Footer:      embedFooter{Text: "WAN IP Check"},
+		}},
+	}
+}
+
+// buildCheckSuccessPayload reports a successful IP check. It is used by the
+// ip_check_success trigger, which fires on every successful check.
+func buildCheckSuccessPayload(event IPEvent) discordPayload {
+	return discordPayload{
+		Username:  "WAN IP Check",
+		AvatarURL: avatarURL,
+		Embeds: []discordEmbed{{
+			Title:       ":white_check_mark: IP Check Succeeded",
+			Description: fmt.Sprintf("WAN Interface **%s**: IP address is **%s**.", event.WANInterfaceName, event.NewIP),
+			Color:       colorGreen,
+			Fields: []embedField{
+				{Name: "Current IP", Value: "**" + event.NewIP + "**", Inline: false},
+			},
+			Timestamp: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+			Footer:    embedFooter{Text: "WAN IP Check - Check Succeeded"},
 		}},
 	}
 }

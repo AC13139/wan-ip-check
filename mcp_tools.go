@@ -148,6 +148,57 @@ func (m *MCPServer) handleGetRecentHistory(_ context.Context, req mcp.CallToolRe
 	return mcpJSON("history", entries)
 }
 
+// handleGetSpeedTestResults — get_speedtest_results
+func (m *MCPServer) handleGetSpeedTestResults(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	wans, err := m.app.db.ListWANInterfaces()
+	if err != nil {
+		return mcpError("wan list failed", err)
+	}
+
+	filterID := int64(req.GetInt("wan_id", 0))
+
+	type row struct {
+		WANInterfaceID   int64   `json:"wan_interface_id"`
+		WANInterfaceName string  `json:"wan_interface_name"`
+		CurrentIP        string  `json:"current_ip,omitempty"`
+		Measured         bool    `json:"measured"`
+		Provider         string  `json:"provider,omitempty"`
+		Server           string  `json:"server,omitempty"`
+		PingMs           float64 `json:"ping_ms,omitempty"`
+		DownloadMbps     float64 `json:"download_mbps,omitempty"`
+		UploadMbps       float64 `json:"upload_mbps,omitempty"`
+		MeasuredAt       string  `json:"measured_at,omitempty"`
+	}
+
+	out := []row{}
+	for _, wi := range wans {
+		if filterID > 0 && wi.ID != filterID {
+			continue
+		}
+		state, _ := m.app.db.GetWANInterfaceState(wi.ID)
+		r := row{WANInterfaceID: wi.ID, WANInterfaceName: wi.Name}
+		if state != nil {
+			r.CurrentIP = state.LastObservedIP
+		}
+		// Only a measurement taken against the current IP is reported.
+		raw, err := m.app.db.GetLatestActionResult(wi.ID, SpeedTestType, r.CurrentIP)
+		if err == nil && raw != "" {
+			var sr SpeedTestResult
+			if json.Unmarshal([]byte(raw), &sr) == nil {
+				r.Measured = true
+				r.Provider = sr.Provider
+				r.Server = sr.Server
+				r.PingMs = sr.PingMs
+				r.DownloadMbps = sr.DownloadMbps
+				r.UploadMbps = sr.UploadMbps
+				r.MeasuredAt = sr.MeasuredAt
+			}
+		}
+		out = append(out, r)
+	}
+	return mcpJSON("speedtest_results", out)
+}
+
 // handleGetFailedActions — get_failed_actions
 func (m *MCPServer) handleGetFailedActions(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	// Scan every WAN's failed + abandoned queue. Cheap — bounded by

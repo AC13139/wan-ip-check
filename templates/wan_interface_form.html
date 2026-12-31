@@ -154,10 +154,11 @@
       <span>{{.Name}}</span>
       <span class="type-label">{{.Type}}</span>
       {{$trigger := index $.LinkedTriggers .ID}}
-      <select name="trigger_{{.ID}}" class="form-select" style="width:auto;padding:4px 24px 4px 8px;font-size:12px">
-        <option value="ip_changed" {{if eq $trigger "ip_changed"}}selected{{end}}>ip_changed</option>
-        <option value="ip_unchanged_daily" {{if eq $trigger "ip_unchanged_daily"}}selected{{end}}>daily_summary</option>
-        <option value="both" {{if eq $trigger "both"}}selected{{end}}>both</option>
+      <select name="trigger_{{.ID}}" class="form-select" multiple size="3"
+              style="width:auto;padding:4px 8px;font-size:12px">
+        <option value="ip_changed" {{if hastrig $trigger "ip_changed"}}selected{{end}}>ip_changed</option>
+        <option value="ip_unchanged_daily" {{if hastrig $trigger "ip_unchanged_daily"}}selected{{end}}>daily_summary</option>
+        <option value="ip_check_success" {{if hastrig $trigger "ip_check_success"}}selected{{end}}>check_success</option>
       </select>
     </div>
     {{end}}

@@ -1,27 +1,37 @@
-{{range .}}
+{{range $field := .}}
 <div class="form-group">
-  <label class="form-label">{{.Label}}{{if .Required}} *{{end}}</label>
-  {{if eq .Type "password"}}
-  <input type="password" name="config_{{.Name}}" class="form-input mono"
-         {{if .Required}}required{{end}} placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
-  {{else if eq .Type "textarea"}}
-  <textarea name="config_{{.Name}}" class="form-textarea mono"
-            {{if .Required}}required{{end}} placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}></textarea>
-  {{else if eq .Type "select"}}
-  <select name="config_{{.Name}}" class="form-select"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
+  <label class="form-label">{{$field.Label}}{{if $field.Required}} *{{end}}</label>
+  {{if eq $field.Type "password"}}
+  <input type="password" name="config_{{$field.Name}}" class="form-input mono"
+         {{if $field.Required}}required{{end}} placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
+  {{else if eq $field.Type "textarea"}}
+  <textarea name="config_{{$field.Name}}" class="form-textarea mono"
+            {{if $field.Required}}required{{end}} placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>{{$field.Default}}</textarea>
+  {{else if eq $field.Type "select"}}
+  <select name="config_{{$field.Name}}" class="form-select"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
+    {{if $field.Options}}
+    {{range $opt := $field.Options}}<option value="{{$opt}}"{{if eq $opt $field.Default}} selected{{end}}>{{$opt}}</option>{{end}}
+    {{else}}
     <option value="POST">POST</option>
     <option value="GET">GET</option>
     <option value="PUT">PUT</option>
     <option value="PATCH">PATCH</option>
+    {{end}}
   </select>
-  {{else if eq .Type "tags"}}
-  <input type="text" name="config_{{.Name}}" class="form-input mono"
-         {{if .Required}}required{{end}} placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
+  {{else if eq $field.Type "number"}}
+  <input type="number" name="config_{{$field.Name}}" class="form-input mono" min="0"
+         value="{{$field.Default}}"
+         {{if $field.Required}}required{{end}} placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
+  {{else if eq $field.Type "tags"}}
+  <input type="text" name="config_{{$field.Name}}" class="form-input mono"
+         value="{{$field.Default}}"
+         {{if $field.Required}}required{{end}} placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
   <div class="form-help">Comma-separated values</div>
   {{else}}
-  <input type="text" name="config_{{.Name}}" class="form-input"
-         {{if .Required}}required{{end}} placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
+  <input type="text" name="config_{{$field.Name}}" class="form-input"
+         value="{{$field.Default}}"
+         {{if $field.Required}}required{{end}} placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
   {{end}}
-  {{if .HelpText}}<div class="form-help">{{.HelpText}}</div>{{end}}
+  {{if $field.HelpText}}<div class="form-help">{{$field.HelpText}}</div>{{end}}
 </div>
 {{end}}

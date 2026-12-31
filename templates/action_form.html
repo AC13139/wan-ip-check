@@ -48,38 +48,48 @@
       {{if .CustomFormHTML}}
       {{.CustomFormHTML}}
       {{else}}
-      {{range .Schema}}
+      {{range $field := .Schema}}
       <div class="form-group">
-        <label class="form-label">{{.Label}}{{if .Required}} *{{end}}</label>
-        {{if eq .Type "password"}}
-        <input type="password" name="config_{{.Name}}" class="form-input mono"
-               value="{{index $.ConfigValues .Name}}"
-               {{if .Required}}required{{end}}
-               placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
-        {{else if eq .Type "textarea"}}
-        <textarea name="config_{{.Name}}" class="form-textarea mono"
-                  {{if .Required}}required{{end}}
-                  placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}>{{index $.ConfigValues .Name}}</textarea>
-        {{else if eq .Type "select"}}
-        <select name="config_{{.Name}}" class="form-select"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
-          <option value="POST" {{if eq (index $.ConfigValues .Name) "POST"}}selected{{end}}>POST</option>
-          <option value="GET" {{if eq (index $.ConfigValues .Name) "GET"}}selected{{end}}>GET</option>
-          <option value="PUT" {{if eq (index $.ConfigValues .Name) "PUT"}}selected{{end}}>PUT</option>
-          <option value="PATCH" {{if eq (index $.ConfigValues .Name) "PATCH"}}selected{{end}}>PATCH</option>
+        <label class="form-label">{{$field.Label}}{{if $field.Required}} *{{end}}</label>
+        {{if eq $field.Type "password"}}
+        <input type="password" name="config_{{$field.Name}}" class="form-input mono"
+               value="{{cfgval $.ConfigValues $field.Name}}"
+               {{if $field.Required}}required{{end}}
+               placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
+        {{else if eq $field.Type "textarea"}}
+        <textarea name="config_{{$field.Name}}" class="form-textarea mono"
+                  {{if $field.Required}}required{{end}}
+                  placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>{{cfgval $.ConfigValues $field.Name}}</textarea>
+        {{else if eq $field.Type "select"}}
+        <select name="config_{{$field.Name}}" class="form-select"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
+          {{if $field.Options}}
+          {{$current := cfgval $.ConfigValues $field.Name}}
+          {{range $opt := $field.Options}}<option value="{{$opt}}"{{if eq $current $opt}} selected{{else if and (eq $current "") (eq $opt $field.Default)}} selected{{end}}>{{$opt}}</option>{{end}}
+          {{else}}
+          <option value="POST" {{if eq (cfgval $.ConfigValues $field.Name) "POST"}}selected{{end}}>POST</option>
+          <option value="GET" {{if eq (cfgval $.ConfigValues $field.Name) "GET"}}selected{{end}}>GET</option>
+          <option value="PUT" {{if eq (cfgval $.ConfigValues $field.Name) "PUT"}}selected{{end}}>PUT</option>
+          <option value="PATCH" {{if eq (cfgval $.ConfigValues $field.Name) "PATCH"}}selected{{end}}>PATCH</option>
+          {{end}}
         </select>
-        {{else if eq .Type "tags"}}
-        <input type="text" name="config_{{.Name}}" class="form-input mono"
-               value="{{index $.ConfigValues .Name}}"
-               {{if .Required}}required{{end}}
-               placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
+        {{else if eq $field.Type "number"}}
+        <input type="number" name="config_{{$field.Name}}" class="form-input mono" min="0"
+               value="{{cfgval $.ConfigValues $field.Name}}"
+               {{if $field.Required}}required{{end}}
+               placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
+        {{else if eq $field.Type "tags"}}
+        <input type="text" name="config_{{$field.Name}}" class="form-input mono"
+               value="{{cfgval $.ConfigValues $field.Name}}"
+               {{if $field.Required}}required{{end}}
+               placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
         <div class="form-help">Comma-separated values</div>
         {{else}}
-        <input type="text" name="config_{{.Name}}" class="form-input{{if .IsSecret}} mono{{end}}"
-               value="{{index $.ConfigValues .Name}}"
-               {{if .Required}}required{{end}}
-               placeholder="{{.Placeholder}}"{{if .HelpText}} title="{{.HelpText}}"{{end}}>
+        <input type="text" name="config_{{$field.Name}}" class="form-input{{if $field.IsSecret}} mono{{end}}"
+               value="{{cfgval $.ConfigValues $field.Name}}"
+               {{if $field.Required}}required{{end}}
+               placeholder="{{$field.Placeholder}}"{{if $field.HelpText}} title="{{$field.HelpText}}"{{end}}>
         {{end}}
-        {{if .HelpText}}<div class="form-help">{{.HelpText}}</div>{{end}}
+        {{if $field.HelpText}}<div class="form-help">{{$field.HelpText}}</div>{{end}}
       </div>
       {{end}}
       {{end}}
@@ -143,10 +153,10 @@
         {{end}}
       </select>
       <span class="trigger-label">when</span>
-      <select class="form-select trigger-event" aria-label="Event type">
+      <select class="form-select trigger-event" aria-label="Event type" multiple size="3">
         <option value="ip_changed">IP changes</option>
         <option value="ip_unchanged_daily">Daily summary (no change)</option>
-        <option value="both">Both</option>
+        <option value="ip_check_success">Every successful IP check</option>
       </select>
       <button type="button" class="btn btn-sm btn-danger trigger-remove" title="Remove this trigger">×</button>
     </div>
@@ -166,9 +176,14 @@
       rows.forEach(function (row) {
         var wanID = parseInt(row.querySelector('.trigger-wan').value || '0', 10);
         if (!wanID) return;
+        var sel = row.querySelector('.trigger-event');
+        var events = Array.prototype.slice.call(sel.selectedOptions).map(function (o) {
+          return o.value;
+        });
+        if (events.length === 0) events = ['ip_changed'];
         data.push({
           wan_interface_id: wanID,
-          trigger_on: row.querySelector('.trigger-event').value || 'ip_changed'
+          trigger_on: events.join(',')
         });
       });
       hidden.value = JSON.stringify(data);
@@ -189,7 +204,11 @@
       var row = node.querySelector('.trigger-row');
       if (existing) {
         row.querySelector('.trigger-wan').value = String(existing.WANInterfaceID || existing.wan_interface_id || '');
-        row.querySelector('.trigger-event').value = existing.TriggerOn || existing.trigger_on || 'ip_changed';
+        var events = String(existing.TriggerOn || existing.trigger_on || 'ip_changed').split(',');
+        var sel = row.querySelector('.trigger-event');
+        Array.prototype.forEach.call(sel.options, function (opt) {
+          if (events.indexOf(opt.value) !== -1) opt.selected = true;
+        });
       }
       wireRow(row);
       list.appendChild(node);
