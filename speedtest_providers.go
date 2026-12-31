@@ -64,7 +64,7 @@ func measurePing(ctx context.Context, client *http.Client, url string, n int) (f
 		start := time.Now()
 		// The URL comes from the operator-configured action config, the same
 		// trust model the WAN interface probe URLs already use.
-		// codeql[go/request-forgery]
+		// lgtm[go/request-forgery]
 		resp, err := client.Do(req)
 		if err != nil {
 			return 0, err
